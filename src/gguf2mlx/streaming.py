@@ -6,6 +6,7 @@ import json
 import shutil
 import struct
 import tempfile
+from io import BufferedWriter
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,8 @@ class StreamingShardWriter:
         self._header: dict[str, dict] = {}
         self._temp = tempfile.TemporaryDirectory(prefix=".tensor-stream-", dir=root)
         self._payload = Path(self._temp.name) / "payload"
+        self._payload_handle: BufferedWriter | None = None
+        self._closed = False
 
     def __enter__(self):
         return self
@@ -40,9 +43,15 @@ class StreamingShardWriter:
         self.close()
 
     def close(self) -> None:
+        if self._payload_handle is not None:
+            self._payload_handle.close()
+            self._payload_handle = None
+        self._closed = True
         self._temp.cleanup()
 
     def add(self, name: str, array: np.ndarray, *, dtype: str | None = None) -> None:
+        if self._closed:
+            raise RuntimeError("StreamingShardWriter is already closed")
         if name == "__metadata__" or name in self.weight_map:
             raise ValueError(f"Duplicate or reserved output tensor name: {name}")
         if dtype is not None:
@@ -69,8 +78,15 @@ class StreamingShardWriter:
             self.flush()
         # tofile handles strided layouts without building a shard-sized bytes copy.
         little_endian = array.astype(arr_dtype.newbyteorder("<"), copy=False)
-        with self._payload.open("ab") as handle:
-            little_endian.tofile(handle)
+        if self._payload_handle is None:
+            self._payload_handle = self._payload.open("ab")
+        start_offset = self._payload_handle.tell()
+        try:
+            little_endian.tofile(self._payload_handle)
+        except Exception:
+            self._payload_handle.seek(start_offset)
+            self._payload_handle.truncate(start_offset)
+            raise
         self._header[name] = {
             "dtype": dtype_name,
             "shape": list(array.shape),
@@ -83,6 +99,9 @@ class StreamingShardWriter:
     def flush(self) -> None:
         if not self._header:
             return
+        if self._payload_handle is not None:
+            self._payload_handle.close()
+            self._payload_handle = None
         header = json.dumps(
             {"__metadata__": {"format": "np"}, **self._header},
             separators=(",", ":"),

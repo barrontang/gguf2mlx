@@ -455,7 +455,7 @@ class MiniCPMV47Adapter:
         for prefix, target in prefixes:
             if name.startswith(prefix):
                 suffix = name[len(prefix):]
-                if suffix.startswith("vit_merger.") and self.downsample_mode == "4x":
+                if target == "vit_merger." and self.downsample_mode == "4x":
                     return None
                 return target + suffix
         return None

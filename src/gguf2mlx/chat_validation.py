@@ -44,13 +44,16 @@ def validate_chat_template(
     template_source: str, expected_markers: list[str] | None = None
 ) -> dict[str, str]:
     """Render canonical conversations and reject unresolved template syntax."""
+    if not isinstance(template_source, str) or not template_source.strip():
+        raise ValueError("Chat template must be a non-empty string")
     try:
-        from jinja2 import Environment, StrictUndefined, TemplateError
+        from jinja2 import StrictUndefined, TemplateError
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
     except ImportError as error:
         raise RuntimeError("Chat validation requires jinja2>=3.1.6") from error
 
     expected_markers = expected_markers or []
-    environment = Environment(undefined=StrictUndefined, autoescape=False)
+    environment = ImmutableSandboxedEnvironment(undefined=StrictUndefined, autoescape=False)
     try:
         template = environment.from_string(template_source)
         rendered = {
@@ -88,9 +91,19 @@ def main(argv: list[str] | None = None) -> None:
         template_source = template_path.read_text(encoding="utf-8")
     else:
         config_path = args.model_dir / "tokenizer_config.json"
+        if not config_path.exists():
+            raise SystemExit(f"No chat template or tokenizer_config.json found in {args.model_dir}")
         config = json.loads(config_path.read_text(encoding="utf-8"))
         template_source = config.get("chat_template")
-        if not template_source:
+        if isinstance(template_source, list):
+            default_entry = next(
+                (entry for entry in template_source if isinstance(entry, dict) and entry.get("name") == "default"),
+                template_source[0] if template_source else None,
+            )
+            template_source = (
+                default_entry.get("template") if isinstance(default_entry, dict) else None
+            )
+        if not isinstance(template_source, str) or not template_source.strip():
             raise SystemExit("No chat template found in converted model")
 
     rendered = validate_chat_template(template_source, args.expect_marker)

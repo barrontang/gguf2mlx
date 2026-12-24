@@ -305,6 +305,10 @@ class PlanAdapter:
     #: target-name fragments that belong to the projector, not the tower, so a
     #: hybrid run does not discard them along with the vision weights
     projector_markers: ClassVar[tuple[str, ...]] = (".merger.", "multi_modal_projector.")
+    #: target-name fragments kept from GGUF during hybrid runs (defaults to
+    #: ``projector_markers``; adapters like Qwen3-VL add ``deepstack_merger_list``
+    #: and ``pos_embed`` which HF hybrid conversion skips).
+    hybrid_gguf_markers: ClassVar[tuple[str, ...]] = ()
     special_tokens: ClassVar[dict[str, str]] = {}
 
     # Set by each concrete adapter; declared here so the shared text-metadata
@@ -1273,13 +1277,18 @@ def convert_vlm(
             "supply the matching original HF config rather than discarding a distinct LM head."
         )
     if qwen:
+        kept_from_gguf = qwen.hybrid_gguf_markers or qwen.projector_markers
         for name, sources, axis in qwen.vision_plan:
             category = (
                 "projector"
                 if any(marker in name for marker in qwen.projector_markers)
                 else "vision_gguf"
             )
-            if category == "vision_gguf" and hf_fallback_vision:
+            if (
+                category == "vision_gguf"
+                and hf_fallback_vision
+                and not any(marker in name for marker in kept_from_gguf)
+            ):
                 counts["vision_gguf_ignored"] += sum(src in qwen_tensors for src in sources)
                 continue
             missing_sources = [src for src in sources if src not in qwen_tensors]
@@ -1336,11 +1345,16 @@ def convert_vlm(
         )
         raise ValueError(f"Missing required VLM tensors: {', '.join(missing[:8])}.{hint}")
     writer.finish()
+    resolved_root = root.resolve()
     for asset in ASSETS:
         if asset == "config.json":
             continue
         path = root / asset
         if path.is_file():
+            if path.is_symlink() and not path.resolve().is_relative_to(resolved_root):
+                raise ValueError(f"HF asset symlink escapes source directory: {asset!r}")
+            if not path.resolve().is_relative_to(resolved_root):
+                raise ValueError(f"HF asset escapes source directory: {asset!r}")
             shutil.copyfile(path, output_path / asset)
     config["torch_dtype"] = dtype
     config["text_config"] = {**text, "torch_dtype": dtype}
@@ -1351,8 +1365,12 @@ def convert_vlm(
         config.update(qwen.output_overrides)
         if not qwen.nested_text_config:
             # mlx-vlm rebuilds ``text_config`` from the root of config.json for
-            # this family, so the language hyperparameters must also be flat.
-            config.update(text)
+            # this family, so the language hyperparameters must also be flat
+            # without clobbering the emitted VLM ``model_type`` or ``torch_dtype``.
+            config.update({
+                key: value for key, value in text.items()
+                if key not in ("model_type", "torch_dtype")
+            })
     elif minicpm:
         config["vision_config"] = {**vision, "torch_dtype": dtype}
     if direct_quant:
@@ -1362,10 +1380,15 @@ def convert_vlm(
                 if preserve_source_quant else
                 "VLM direct quantization found no supported language projections"
             )
-        config["quantization"] = {
+        quantization: dict[str, Any] = {
             "group_size": 32 if preserve_source_quant else q_group_size,
             "bits": q_bits, "mode": q_mode,
         }
+        if preserve_source_quant:
+            for stem, info in sorted(source_precision.items()):
+                if info["method"] == "keep_float":
+                    quantization[stem] = False
+        config["quantization"] = quantization
         config["vision_config"]["skip_vision"] = True
     _write_json(output_path / "config.json", config)
     _write_json(output_path / "vlm_conversion_report.json", {

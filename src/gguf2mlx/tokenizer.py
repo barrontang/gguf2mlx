@@ -208,6 +208,15 @@ class TokenizerSource:
             raise TokenizerSchemaError(
                 "tokenizer.ggml.scores", "requires a finite score for every token",
             )
+        for role_name, role_id in (
+            ("bos", self.bos_id),
+            ("eos", self.eos_id),
+            ("pad", self.pad_id),
+        ):
+            if role_id != -1 and not 0 <= role_id < len(self.tokens):
+                raise TokenizerSchemaError(
+                    f"{role_name}_token_id", "token ID is outside the vocabulary",
+                )
         for token_id in self.special_token_ids:
             if not 0 <= token_id < len(self.tokens):
                 raise TokenizerSchemaError(
@@ -218,6 +227,7 @@ class TokenizerSource:
 
     def build(self) -> dict[str, Any]:
         """Build the ``tokenizer.json`` document for this source."""
+        self.validate()
         return build_tokenizer_json(self)
 
 
@@ -355,6 +365,7 @@ def _sentencepiece_pipeline(
             {"type": "Strip", "content": " ", "start": 1, "stop": 0},
         ],
     }
+    is_t5 = source.model.lower() == "t5"
     if not source.add_space_prefix:
         # Without a prefix there is no leading space to strip, and stripping
         # anyway would eat the first character of the first token.
@@ -374,14 +385,19 @@ def _sentencepiece_pipeline(
         "prepend_scheme": "always" if source.add_space_prefix else "never",
         "split": True,
     }
-    if source.model == "t5":
+    if is_t5:
         normalizer, pre_tokenizer = _t5_normalizer(source)
     if sentencepiece_bpe:
         # The SentencePiece corpus already contains the word-boundary markers, so
-        # the normalizer is *only* the whitespace rewriting plus the marker swap.
+        # the normalizer is *only* the whitespace rewriting plus the marker swap
+        # (and any shipped precompiled_charsmap).
         # Anything applied before that would change text relative to training,
         # which is why the NFC default is replaced rather than extended.
         normalizers: list[dict[str, Any]] = []
+        if source.precompiled_charsmap:
+            normalizers.append({
+                "type": "Precompiled", "precompiled_charsmap": source.precompiled_charsmap,
+            })
         if source.remove_extra_whitespaces:
             normalizers.extend([
                 {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},

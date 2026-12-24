@@ -299,9 +299,22 @@ def non_affine_reason(qtype: Any) -> str | None:
     from "this type is unknown to the module", which is what the conversion
     report needs to tell a user apart.
     """
-    name = qtype if isinstance(qtype, str) else getattr(qtype, "name", None)
-    if not isinstance(name, str):
-        return None
+    if isinstance(qtype, str):
+        name = qtype
+    else:
+        raw_name = getattr(qtype, "name", None)
+        if isinstance(raw_name, str):
+            name = raw_name
+        else:
+            try:
+                from gguf.constants import GGMLQuantizationType
+
+                resolved = GGMLQuantizationType(int(qtype)).name
+            except (ImportError, TypeError, ValueError):
+                return None
+            if not isinstance(resolved, str):
+                return None
+            name = resolved
     return NON_AFFINE_QTYPES.get(name)
 
 
@@ -322,6 +335,14 @@ def block_elements(qtype: Any) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _validate_floating_dtype(floating_dtype: str) -> str:
+    if floating_dtype not in ("float16", "float32", "float64"):
+        raise ValueError(
+            f"unsupported floating_dtype {floating_dtype!r}; expected float16, float32, or float64"
+        )
+    return floating_dtype
+
+
 def _pack_bitstream(codes: np.ndarray, bits: int, group: int) -> np.ndarray:
     """Pack ``group`` codes of ``bits`` each into ``uint32`` words, LSB-first."""
     rows = codes.shape[0]
@@ -329,13 +350,13 @@ def _pack_bitstream(codes: np.ndarray, bits: int, group: int) -> np.ndarray:
     words = group * bits // 32
     out = np.empty((rows, groups * words), dtype=np.uint32)
     # Bound the temporary bit matrix: bits=6 needs 6 bytes per code.
-    step = max(1, (8 * 1024 * 1024) // max(1, group * bits))
+    step = max(1, (8 * 1024 * 1024) // max(1, groups * group * bits))
     for start in range(0, rows, step):
         block = codes[start:start + step].reshape(-1, groups, group, 1)
         shifts = np.arange(bits, dtype=np.uint8).reshape(1, 1, 1, bits)
         bit_matrix = ((block >> shifts) & 1).astype(np.uint8).reshape(-1, groups, group * bits)
         packed = np.packbits(bit_matrix, axis=-1, bitorder="little")
-        out[start:start + step] = np.ascontiguousarray(packed).view(np.uint32).reshape(
+        out[start:start + step] = np.ascontiguousarray(packed).view("<u4").reshape(
             -1, groups * words
         )
     return out
@@ -347,23 +368,32 @@ def pack_codes(codes: np.ndarray, bits: int) -> np.ndarray:
     ``cols`` must be a multiple of the 32-value group used by the mappings so
     that every group starts on a word boundary.
     """
-    codes = np.ascontiguousarray(codes, dtype=np.uint8)
-    if codes.ndim != 2:
-        raise ValueError(f"codes must be 2-D, got shape {codes.shape}")
-    rows, cols = codes.shape
+    raw_codes = np.asarray(codes)
+    if raw_codes.ndim != 2:
+        raise ValueError(f"codes must be 2-D, got shape {raw_codes.shape}")
     if bits not in (4, 5, 6, 8):
         raise ValueError(f"unsupported MLX affine bit-width: {bits}")
+    if not np.issubdtype(raw_codes.dtype, np.integer):
+        raise ValueError(f"codes must have an integer dtype, got {raw_codes.dtype}")
+    if raw_codes.size:
+        max_code = (1 << bits) - 1
+        if int(raw_codes.min()) < 0 or int(raw_codes.max()) > max_code:
+            raise ValueError(
+                f"codes for {bits}-bit affine packing must be in [0, {max_code}]"
+            )
+    codes = np.ascontiguousarray(raw_codes, dtype=np.uint8)
+    rows, cols = codes.shape
     if cols % AFFINE_GROUP_SIZE:
         raise ValueError(
             f"column count {cols} is not a multiple of the affine group size "
             f"{AFFINE_GROUP_SIZE}"
         )
     if bits == 4:
-        chunks = codes.reshape(rows, cols // 8, 8).astype(np.uint32)
+        chunks = codes.reshape(rows, cols // 8, 8).astype(np.uint32) & np.uint32(0x0F)
         shifts = np.arange(8, dtype=np.uint32) * 4
         return cast(np.ndarray, np.bitwise_or.reduce(chunks << shifts, axis=-1))
     if bits == 8:
-        chunks = codes.reshape(rows, cols // 4, 4).astype(np.uint32)
+        chunks = codes.reshape(rows, cols // 4, 4).astype(np.uint32) & np.uint32(0xFF)
         shifts = np.arange(4, dtype=np.uint32) * 8
         return cast(np.ndarray, np.bitwise_or.reduce(chunks << shifts, axis=-1))
     return _pack_bitstream(codes, bits, AFFINE_GROUP_SIZE)
@@ -372,27 +402,43 @@ def pack_codes(codes: np.ndarray, bits: int) -> np.ndarray:
 def unpack_codes(packed: np.ndarray, bits: int, cols: int) -> np.ndarray:
     """Inverse of :func:`pack_codes`; the basis of the conversion audit."""
     packed = np.ascontiguousarray(packed)
+    if packed.ndim != 2:
+        raise ValueError(f"packed must be 2-D, got shape {packed.shape}")
+    if packed.dtype != np.uint32:
+        raise ValueError(f"packed must have dtype uint32, got {packed.dtype}")
     if bits not in (4, 5, 6, 8):
         raise ValueError(f"unsupported MLX affine bit-width: {bits}")
     if cols % AFFINE_GROUP_SIZE:
         raise ValueError(f"column count {cols} is not a multiple of {AFFINE_GROUP_SIZE}")
+    expected_words = cols * bits // 32
+    if packed.shape[1] != expected_words:
+        raise ValueError(
+            f"packed has {packed.shape[1]} words per row, expected {expected_words} "
+            f"for cols={cols}, bits={bits}"
+        )
     rows = packed.shape[0]
+    if rows == 0 or cols == 0:
+        return np.empty((rows, cols), dtype=np.uint8)
     if bits == 4:
-        words = packed.astype(np.uint32)[:, :, None]
+        words = packed[:, :, None]
         shifts = np.arange(8, dtype=np.uint32) * 4
         codes = (words >> shifts) & 0x0F
-        return codes.astype(np.uint8).reshape(rows, cols)
+        return cast(np.ndarray, codes.astype(np.uint8).reshape(rows, cols))
     if bits == 8:
-        words = packed.astype(np.uint32)[:, :, None]
+        words = packed[:, :, None]
         shifts = np.arange(4, dtype=np.uint32) * 8
         codes = (words >> shifts) & 0xFF
-        return codes.astype(np.uint8).reshape(rows, cols)
-    nbytes = int(packed.size // rows) * 4
-    raw = np.ascontiguousarray(packed).view(np.uint8).reshape(rows, nbytes)
-    unpacked = np.unpackbits(raw, axis=1, bitorder="little")
-    unpacked = unpacked.reshape(rows, cols, bits).astype(np.uint16)
-    weights = (np.uint16(1) << np.arange(bits, dtype=np.uint16)).reshape(1, 1, bits)
-    return cast(np.ndarray, np.sum(unpacked * weights, axis=-1).astype(np.uint8))
+        return cast(np.ndarray, codes.astype(np.uint8).reshape(rows, cols))
+    nbytes = expected_words * 4
+    out = np.empty((rows, cols), dtype=np.uint8)
+    step = max(1, (8 * 1024 * 1024) // max(1, cols * bits))
+    weights = (np.uint8(1) << np.arange(bits, dtype=np.uint8)).reshape(1, 1, bits)
+    for start in range(0, rows, step):
+        stop = min(rows, start + step)
+        raw = packed[start:stop].view(np.uint8).reshape(stop - start, nbytes)
+        unpacked = np.unpackbits(raw, axis=1, bitorder="little").reshape(stop - start, cols, bits)
+        out[start:stop] = np.sum(unpacked * weights, axis=-1, dtype=np.uint8)
+    return out
 
 
 def affine_decode(
@@ -406,18 +452,23 @@ def affine_decode(
     packed = np.ascontiguousarray(packed)
     scales = np.asarray(scales)
     biases = np.asarray(biases)
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
     if scales.shape != biases.shape or scales.ndim != 2:
         raise ValueError(
             f"scales{scales.shape} and biases{biases.shape} must be 2-D and equal in shape"
         )
+    if packed.ndim != 2:
+        raise ValueError(f"packed must be 2-D, got shape {packed.shape}")
     rows = scales.shape[0]
-    cols = int(scales.shape[1]) * group_size
+    n_groups = int(scales.shape[1])
+    cols = n_groups * group_size
     if packed.shape[0] != rows:
         raise ValueError(f"packed has {packed.shape[0]} rows but scales have {rows}")
-    codes = unpack_codes(packed, bits, cols).astype(np.float32)
-    scale = scales.astype(np.float32).repeat(group_size, axis=1)
-    bias = biases.astype(np.float32).repeat(group_size, axis=1)
-    return codes * scale + bias
+    codes = unpack_codes(packed, bits, cols).astype(np.float32).reshape(rows, n_groups, group_size)
+    scale = scales.astype(np.float32)[..., None]
+    bias = biases.astype(np.float32)[..., None]
+    return (codes * scale + bias).reshape(rows, cols)
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +528,7 @@ def _fifth_bits(qh: np.ndarray) -> np.ndarray:
     of error a shape check cannot see.
     """
     words = np.ascontiguousarray(qh).copy().view("<u4").reshape(qh.shape[0], 1)
-    return ((words >> np.arange(32, dtype=np.uint32)) & np.uint32(1)).astype(np.uint8)
+    return cast(np.ndarray, ((words >> np.arange(32, dtype=np.uint32)) & np.uint32(1)).astype(np.uint8))
 
 
 def _legacy_blocks(
@@ -762,13 +813,19 @@ def _q6k_chunk(
     sub = (codes.reshape(count, 8, 2, 16) - 32.0) * d[..., None] * pair[..., None]
     values = sub.reshape(count, 8, 32)
 
-    # Candidate 1: the coarser sub-block scale, codes divided through by the
-    # scale ratio. Exact for the coarser of the two sub-blocks.
+    # Candidate 1: the coarser sub-block scale with a non-negative affine scale.
+    # Signed 6-bit offsets (q - 32) are asymmetric in [-32, +31], so flipping
+    # signs when d < 0 would clip q = 0 to 63. For matched pairs with a negative
+    # effective scale (d * sc < 0), emit c = 63 - q, scale = |d * sc|,
+    # bias = -31 * scale, which is exact for all q in [0, 63] with scale > 0.
     magnitudes = np.abs(pair)
     coarse = magnitudes.max(axis=-1)
-    scale = d * coarse[..., None]
+    abs_d = np.abs(d)
+    d_sign = np.where(d < 0, -1.0, 1.0)
+    scale = abs_d * coarse[..., None]
     zero = coarse == 0
-    ratio = pair / np.where(zero, 1.0, coarse)[..., None]
+    signed_pair = d_sign * pair
+    ratio = signed_pair / np.where(zero, 1.0, coarse)[..., None]
     source_codes = np.clip(_round_half_away_from_zero(
         (codes.reshape(count, 8, 2, 16) - 32.0) * ratio[..., None]
     ) + 32.0, 0, 63).reshape(count, 8, 32)
@@ -777,34 +834,47 @@ def _q6k_chunk(
     ] = 32.0
     source_bias = -32.0 * scale
 
+    mismatched = pair[..., 0] != pair[..., 1]
+    neg_matched = (~mismatched) & ((d[..., 0] * pair[..., 0]) < 0)
+    if neg_matched.any():
+        source_codes = np.where(neg_matched[..., None], 63.0 - codes, source_codes)
+        source_bias = np.where(neg_matched[..., None], -31.0 * scale, source_bias)
+
     # Candidates 2 and 3: least squares from the source lattice, and from the
     # group's own span. Neither is uniformly better -- the lattice start wins
     # where codes land on the grid, the span start where the sub-block scales
     # differ a lot -- so the lower error wins per group. Applied only where the
     # pair scales disagree: matched groups must keep their exact codes.
-    mismatched = pair[..., 0] != pair[..., 1]
     codes_out = source_codes
     scale_out = scale
     bias_out = source_bias
     if mismatched.any():
-        lattice = _refit_groups(values, source_codes, scale, source_bias, 63)
-        group_low = values.min(axis=-1, keepdims=True)
-        group_high = values.max(axis=-1, keepdims=True)
+        mm_values = values[mismatched]
+        mm_codes = source_codes[mismatched]
+        mm_scale = scale[mismatched]
+        mm_bias = source_bias[mismatched]
+        lattice = _refit_groups(mm_values, mm_codes, mm_scale, mm_bias, 63)
+        group_low = mm_values.min(axis=-1, keepdims=True)
+        group_high = mm_values.max(axis=-1, keepdims=True)
         span_scale = np.maximum(group_high - group_low, 1e-12) / 63.0
         span_bias = group_low
-        span_codes = _codes_for(values, span_scale, span_bias, 63)
-        span = _refit_groups(values, span_codes, span_scale, span_bias, 63)
+        span_codes = _codes_for(mm_values, span_scale, span_bias, 63)
+        span = _refit_groups(mm_values, span_codes, span_scale, span_bias, 63)
 
-        take_span = _group_sse(values, *span) < _group_sse(values, *lattice)
+        take_span = _group_sse(mm_values, *span) < _group_sse(mm_values, *lattice)
         fit_codes = np.where(take_span[..., None], span[0], lattice[0])
         fit_scale = np.where(take_span[..., None], span[1], lattice[1])
         fit_bias = np.where(take_span[..., None], span[2], lattice[2])
 
-        keep = mismatched[..., None]
-        codes_out = np.where(keep, fit_codes, source_codes)
-        scale_out = np.where(keep, fit_scale, scale)
-        bias_out = np.where(keep, fit_bias, source_bias)
+        codes_out = codes_out.copy()
+        scale_out = scale_out.copy()
+        bias_out = bias_out.copy()
+        codes_out[mismatched] = fit_codes
+        scale_out[mismatched] = fit_scale
+        bias_out[mismatched] = fit_bias
 
+    if not np.isfinite(codes_out).all():
+        raise ValueError("non-finite codes encountered while mapping Q6_K tensor")
     packed = pack_codes(codes_out.astype(np.uint8).reshape(count, 256), 6)
     return (
         packed,
@@ -823,6 +893,7 @@ def q6_k_to_affine(
     agree; elsewhere the group is least-squares re-fitted and the error is
     reported through :attr:`MappingResult.inexact_groups`.
     """
+    _validate_floating_dtype(floating_dtype)
     rows, cols = _check_shape(shape, "Q6_K")
     blocks = _blocks(raw, rows, cols, "Q6_K")
     per_row = cols // _BLOCK_ELEMENTS["Q6_K"]
@@ -868,6 +939,7 @@ def refit_tensor_to_affine(
     caller asked for a different width. ``values`` is the decoded tensor, so
     the result is a requantization -- callers must record it as inexact.
     """
+    _validate_floating_dtype(floating_dtype)
     if bits not in (4, 6, 8):
         raise ValueError(f"unsupported MLX affine bit-width: {bits}")
     array = np.ascontiguousarray(values, dtype=np.float32)
@@ -877,6 +949,19 @@ def refit_tensor_to_affine(
             f"multiple of {AFFINE_GROUP_SIZE}, got {array.shape}"
         )
     rows, cols = array.shape
+    if rows == 0 or cols == 0:
+        return MappingResult(
+            packed=np.empty((rows, cols * bits // 32), dtype=np.uint32),
+            scales=np.empty((rows, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
+            biases=np.empty((rows, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
+            bits=bits,
+            group_size=AFFINE_GROUP_SIZE,
+            qtype=f"AFFINE{bits}",
+            exact=False,
+            inexact_groups=0,
+        )
+    if not np.isfinite(array).all():
+        raise ValueError("affine refit requires finite input values")
     levels = float((1 << bits) - 1)
     step = max(1, _CHUNK_VALUES // max(cols, 1))
     packed_parts: list[np.ndarray] = []
@@ -934,6 +1019,7 @@ def map_tensor(
     floating_dtype: str = "float16",
 ) -> MappingResult:
     """Re-express one GGUF tensor, or raise :class:`UnsupportedQuantType`."""
+    _validate_floating_dtype(floating_dtype)
     name = qtype_name(qtype)
     if name is None:
         raise UnsupportedQuantType(
@@ -962,6 +1048,8 @@ def llama_rotary_rows(array: np.ndarray, heads: int) -> np.ndarray:
     Only the row (output-feature) axis moves, so the same call permutes packed
     codes, scales, biases, and float tensors identically.
     """
+    if array.ndim < 1:
+        raise ValueError(f"llama_rotary_rows expects at least 1-D array, got shape {array.shape}")
     rows = int(array.shape[0])
     if heads <= 0 or rows % (2 * heads):
         raise ValueError(

@@ -127,6 +127,8 @@ def validate_gguf_file(filename: str) -> PurePosixPath:
         # does not survive normalisation untouched is a request we cannot map
         # back to exactly one repository entry.
         raise PublishError(f"gguf path is not normalised: {filename!r}")
+    if any(ch in filename for ch in ("\x00", "\n", "\r", "`")):
+        raise PublishError(f"gguf path contains disallowed control characters: {filename!r}")
     if path.suffix.lower() != ".gguf":
         raise PublishError(f"gguf path must end in .gguf: {filename!r}")
     return path
@@ -137,8 +139,16 @@ def validate_gguf_file(filename: str) -> PurePosixPath:
 # --------------------------------------------------------------------------
 
 
-def _shard_name(directory: str, stem: str, index: int, total: int) -> str:
-    name = f"{stem}-{index:05d}-of-{total:05d}.gguf"
+def _shard_name(
+    directory: str,
+    stem: str,
+    index: int,
+    total: int,
+    *,
+    of_token: str = "of",
+    suffix: str = ".gguf",
+) -> str:
+    name = f"{stem}-{index:05d}-{of_token}-{total:05d}{suffix}"
     return f"{directory}/{name}" if directory else name
 
 
@@ -148,10 +158,10 @@ def discover_shards(
     """Return the full shard list for ``gguf_file`` in ascending index order.
 
     A plain (non-split) file returns a single-element list. For a split name
-    like ``model-00001-of-00004.gguf`` every sibling is required: llama.cpp
-    writes split GGUFs as byte slices of one logical file, so a missing shard
-    silently produces a truncated model. When ``files`` (the repository file
-    listing) is supplied, missing indices are reported by number.
+    like ``model-00001-of-00004.gguf`` every sibling is required: missing a
+    shard would silently produce a truncated model. When ``files`` (the
+    repository file listing) is supplied, missing indices are reported by
+    number.
     """
     path = validate_gguf_file(gguf_file)
     match = _SHARD.match(path.name)
@@ -169,8 +179,16 @@ def discover_shards(
             f"split GGUF shard index {index} is outside 1-{total}: {path.name!r}"
         )
 
+    matched_name = match.group(0)
+    tail = matched_name[len(match.group("stem")) + 1:]
+    # tail looks like "00001-of-00004.gguf" (preserving original casing)
+    of_token = tail[6:8]
+    suffix = tail[14:]
     directory = str(path.parent) if str(path.parent) != "." else ""
-    expected = [_shard_name(directory, match.group("stem"), i, total) for i in range(1, total + 1)]
+    expected = [
+        _shard_name(directory, match.group("stem"), i, total, of_token=of_token, suffix=suffix)
+        for i in range(1, total + 1)
+    ]
     if files is not None:
         available = set(files)
         missing = [
@@ -194,13 +212,22 @@ def copy_file_stream(source: Path, target: Path) -> int:
 
 
 def merge_shards(paths: Sequence[Path], target: Path) -> int:
-    """Concatenate shard files into one GGUF and return its size in bytes.
+    """Concatenate byte-slice shard files into one GGUF and return its size.
 
-    Split GGUFs are byte slices of a single file, so concatenating them in
-    index order reconstructs the original byte stream.
+    Refuses standalone GGUF-container split shards (produced by
+    ``llama-gguf-split``, where shard 2+ also starts with ``b"GGUF"`` magic):
+    concatenating those verbatim silently drops shards 2..N from the header.
     """
     if not paths:
         raise PublishError("no GGUF shards to merge")
+    for idx, path in enumerate(paths[1:], start=2):
+        with path.open("rb") as probe:
+            if probe.read(4) == b"GGUF":
+                raise PublishError(
+                    f"shard {idx} ({path.name}) is a standalone GGUF container, "
+                    "not a raw byte slice; merge llama-gguf-split shards with "
+                    "`llama-gguf-split --merge` before converting"
+                )
     expected_size = sum(path.stat().st_size for path in paths)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("wb") as sink:
@@ -420,7 +447,9 @@ class HuggingFaceHub:
 
     def download(self, repo: str, filename: str, revision: str) -> Path:
         return Path(
-            self._load().hf_hub_download(repo, filename, revision=revision)
+            self._load().hf_hub_download(
+                repo, filename, revision=revision, token=self.token
+            )
         )
 
     def load_model_card(self, path: Path):

@@ -214,7 +214,17 @@ def audit_weights(gguf: Path, hf: Path, converted: Path, direct_quant: Path) -> 
     conversion = json.loads((direct_quant / "vlm_conversion_report.json").read_text())
     preserving = conversion["quantization"]["method"] == "preserve_source_q4_k"
     quant_config = json.loads((direct_quant / "config.json").read_text())["quantization"]
-    if preserving and quant_config != {"group_size": 32, "bits": 4, "mode": "affine"}:
+    base_quant = {
+        key: quant_config.get(key) for key in ("group_size", "bits", "mode")
+    }
+    extra_quant = {
+        key: value for key, value in quant_config.items()
+        if key not in ("group_size", "bits", "mode")
+    }
+    if preserving and (
+        base_quant != {"group_size": 32, "bits": 4, "mode": "affine"}
+        or any(value is not False for value in extra_quant.values())
+    ):
         raise ValueError("Source-preserving Q4_K requires affine 4-bit groups of 32")
     with contextlib.ExitStack() as stack:
         def open_weights(root):
