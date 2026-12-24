@@ -79,7 +79,7 @@ def _raw_as(raw: np.ndarray, dtype: Any) -> np.ndarray:
     if flat.dtype == np.dtype(dtype):
         return flat
     if flat.dtype == np.uint8:
-        return flat.view(np.dtype(dtype))
+        return cast(np.ndarray, flat.view(np.dtype(dtype)))
     return flat.astype(dtype)
 
 
@@ -120,6 +120,18 @@ def stored_tensor_to_float32(array: np.ndarray, dtype: str | None = None) -> np.
     return np.asarray(array, dtype=np.float32)
 
 
+def _worst_record(records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not records:
+        return None
+    return max(
+        records,
+        key=lambda r: (
+            1 if math.isnan(r["relative_l2"]) else 0,
+            0.0 if math.isnan(r["relative_l2"]) else r["relative_l2"],
+        ),
+    )
+
+
 def compare(reference: np.ndarray, actual: np.ndarray) -> dict[str, Any]:
     """Compare two tensors of identical shape and count.
 
@@ -142,9 +154,11 @@ def compare(reference: np.ndarray, actual: np.ndarray) -> dict[str, Any]:
             "finite": True,
         }
 
-    diff = act - ref
+    ref64 = ref.astype(np.float64)
+    act64 = act.astype(np.float64)
+    diff = act64 - ref64
     max_abs = float(np.max(np.abs(diff)))
-    norm = float(np.linalg.norm(ref))
+    norm = float(np.linalg.norm(ref64))
     error = float(np.linalg.norm(diff))
     if norm > 0.0:
         relative = error / norm
@@ -190,7 +204,7 @@ def evaluate_weight_gate(
         or record["relative_l2"] > tolerance
     ]
     failures.extend(mismatched)
-    worst = max(tested, key=lambda r: r["relative_l2"], default=None)
+    worst = _worst_record(tested)
 
     return {
         "status": "fail" if failures else ("pass" if tested else "not_run"),
@@ -217,15 +231,26 @@ class _ShardReader:
         self.weight_map: dict[str, str] = {}
         if index_path.exists():
             self.weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+        elif (output_dir / "model.safetensors").exists():
+            single_path = output_dir / "model.safetensors"
+            with safe_open(str(single_path), framework="np") as handle:
+                self.weight_map = dict.fromkeys(handle.keys(), "model.safetensors")
 
         self._safe_open = safe_open
         self._dir = output_dir
+        self._resolved_dir = output_dir.resolve()
         self._handles: dict[str, Any] = {}
+
+    def _shard_path(self, shard: str) -> Path:
+        candidate = (self._dir / shard).resolve()
+        if not candidate.is_relative_to(self._resolved_dir):
+            raise ValueError(f"shard path escapes output directory: {shard!r}")
+        return candidate
 
     def _handle(self, shard: str) -> Any:
         if shard not in self._handles:
             self._handles[shard] = self._safe_open(
-                str(self._dir / shard), framework="np"
+                str(self._shard_path(shard)), framework="np"
             )
         return self._handles[shard]
 
@@ -238,7 +263,7 @@ class _ShardReader:
         except TypeError:
             # safetensors' numpy backend cannot read BF16 ("data type
             # 'bfloat16' not understood"), so widen the raw bit patterns here.
-            return _read_bf16_from_shard(self._dir / shard, name)
+            return _read_bf16_from_shard(self._shard_path(shard), name)
 
     def close(self) -> None:
         self._handles.clear()
@@ -247,15 +272,25 @@ class _ShardReader:
 def _read_bf16_from_shard(path: Path, name: str) -> np.ndarray:
     """Read one BF16 tensor straight from a safetensors file as float32."""
     with Path(path).open("rb") as handle:
-        header_len = int.from_bytes(handle.read(8), "little")
-        header = json.loads(handle.read(header_len))
+        length_bytes = handle.read(8)
+        if len(length_bytes) != 8:
+            raise ValueError(f"truncated safetensors header length in {path}")
+        header_len = int.from_bytes(length_bytes, "little")
+        header_bytes = handle.read(header_len)
+        if len(header_bytes) != header_len:
+            raise ValueError(f"truncated safetensors header in {path}")
+        header = json.loads(header_bytes)
         info = header[name]
         if info["dtype"] != "BF16":
             raise TypeError(f"{name} is {info['dtype']}, not BF16")
         start, end = info["data_offsets"]
+        if start < 0 or end < start:
+            raise ValueError(f"invalid data offsets ({start}, {end}) for {name} in {path}")
         handle.seek(8 + header_len + start)
         raw = handle.read(end - start)
-    bits = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(info["shape"]))
+        if len(raw) != end - start:
+            raise ValueError(f"truncated tensor data for {name} in {path}")
+    bits = np.frombuffer(raw, dtype="<u2").reshape(tuple(info["shape"]))
     return _bf16_bits_to_float32(bits)
 
 
@@ -274,6 +309,7 @@ def audit_weights(
     re-indexed rather than changed. Everything else is counted so the report
     never pretends to have checked more than it did.
     """
+    output_dir = Path(output_dir)
     by_source = {tensor.name: tensor for tensor in reader.tensors}
     shards = _ShardReader(output_dir)
     records: list[dict[str, Any]] = []
@@ -371,6 +407,7 @@ def audit_preserved(
     """
     from .quantize import gguf_codes
 
+    output_dir = Path(output_dir)
     shards = _ShardReader(output_dir)
     by_source = {str(tensor.name): tensor for tensor in reader.tensors}
     records: list[dict[str, Any]] = []
@@ -383,6 +420,14 @@ def audit_preserved(
     tier_of = {
         name: str(meta.get("tier", "exact")) for name, meta in plan.items()
     }
+    unknown_tiers = {
+        name: tier for name, tier in tier_of.items() if tier not in ("exact", "inexact")
+    }
+    if unknown_tiers:
+        shards.close()
+        raise ValueError(
+            f"unknown preserve tier(s) in audit plan: {unknown_tiers}"
+        )
 
     try:
         for name, meta in sorted(plan.items()):
@@ -465,7 +510,7 @@ def audit_preserved(
         status = "pass"
     elif not measured and not failures:
         status = "not_run"
-    worst = max(records, key=lambda record: record["relative_l2"], default=None)
+    worst = _worst_record(records)
     return {
         "tensors": records,
         "mismatches": mismatches,
@@ -510,7 +555,7 @@ def evaluate_preserve_gate(
         or record["relative_l2"] > tolerance
     ]
     failures.extend(list(mismatches))
-    worst = max(tested, key=lambda record: record["relative_l2"], default=None)
+    worst = _worst_record(tested)
     healthy = not failures and math.isfinite(aggregate) and aggregate < tolerance
     if not tested and not failures:
         # Nothing was measured: an empty tier is not a passing tier.
@@ -750,20 +795,35 @@ def verify_weights(
         )
 
     reader = GGUFReader(str(source_gguf))
-    audit = audit_weights(model_dir, reader, layout, dtype or report.get("dtype", "float16"))
+    effective_dtype = dtype or report.get("dtype", "float16")
+    audit = audit_weights(model_dir, reader, layout, effective_dtype)
     gate = evaluate_weight_gate(
         audit["tensors"],
-        dtype or report.get("dtype", "float16"),
+        effective_dtype,
         total_tensors=audit["total_output_tensors"],
         mismatches=audit["mismatches"],
     )
-    return {
+    result: dict[str, Any] = {
         "status": gate["status"],
         "gate": gate,
         "compared": audit["compared"],
         "skipped": audit["skipped"],
         "tensors": audit["tensors"],
     }
+    preserve_plan = report.get("preserve", {}).get("plan") if isinstance(report.get("preserve"), dict) else None
+    if report.get("quant_source") == "preserve" and preserve_plan:
+        preserve_info = report.get("preserve", {})
+        preserve_audit = audit_preserved(
+            model_dir,
+            reader,
+            preserve_plan,
+            tolerance=float(preserve_info.get("tolerance", PRESERVE_TOLERANCE)),
+            fallback=str(preserve_info.get("fallback", "6bit")),
+        )
+        result["preserve"] = preserve_audit
+        if preserve_audit["gate"]["status"] != "pass":
+            result["status"] = "fail"
+    return result
 
 
 def write_report(output_dir: Path, report: dict[str, Any]) -> Path:

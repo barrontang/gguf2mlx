@@ -30,14 +30,15 @@ def test_convert_refuses_a_non_empty_output_directory(tmp_path):
     assert (target / "stale.safetensors").is_file(), "output was touched without --force"
 
 
-def test_convert_force_clears_the_directory_before_starting(tmp_path):
+def test_convert_force_preserves_existing_directory_when_conversion_fails(tmp_path):
     target = _non_empty(tmp_path)
     (target / "nested").mkdir()
     (target / "nested" / "deep.bin").write_bytes(b"old")
 
-    # The conversion itself fails (no such GGUF); only the guard behaviour matters.
+    # --force stages conversion first, so a failed run must not wipe target.
     assert core.convert(str(tmp_path / "missing.gguf"), str(target), force=True) is False
-    assert list(target.iterdir()) == [], "--force did not clear the directory"
+    assert (target / "stale.safetensors").is_file()
+    assert (target / "nested" / "deep.bin").is_file()
 
 
 def test_convert_force_still_rejects_a_file_path(tmp_path):

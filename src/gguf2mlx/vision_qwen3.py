@@ -36,6 +36,12 @@ class Qwen3VisionAdapter(vlm.MropePlanAdapter):
     # Qwen3-VL's processor carries the merge size but not a temporal patch size
     # in every release, so only the geometry mlx-vlm actually reads is asserted.
     processor_geometry = (("patch_size", "patch_size"), ("merge_size", "spatial_merge_size"))
+    hybrid_gguf_markers = (
+        ".merger.",
+        "multi_modal_projector.",
+        ".deepstack_merger_list.",
+        ".pos_embed.",
+    )
 
     def __init__(self, config: dict):
         if config.get("architectures") not in (None, ["Qwen3VLForConditionalGeneration"]):

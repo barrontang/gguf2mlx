@@ -113,6 +113,11 @@ class Qwen3VLTextEncoderConverter:
                 "Qwen-VL requires three positive rope.dimension_sections "
                 "whose sum is half the attention head dimension"
             )
+        if config.get("rope_scaling") is not None:
+            raise ValueError(
+                "Nondefault Qwen-VL rope_freqs/rope_scaling is unsupported; "
+                "refusing to discard source scaling parameters"
+            )
         config["rope_scaling"] = {
             "rope_type": "default",
             "mrope_section": [int(v) for v in sections],

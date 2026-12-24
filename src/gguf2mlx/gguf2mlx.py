@@ -413,8 +413,11 @@ def detect_architecture(reader: GGUFReader) -> str:
 
     if arch == "phi4" or (
         arch in PHI_ARCHES
-        and get_metadata_int(reader, f"{arch}.attention.sliding_window") == 0
-    ) or (name and re.search(r"\bphi[\s._-]*4\b", name, re.IGNORECASE)):
+        and (
+            get_metadata_int(reader, f"{arch}.attention.sliding_window") == 0
+            or (name and re.search(r"\bphi[\s._-]*4\b", name, re.IGNORECASE))
+        )
+    ) or (not arch and name and re.search(r"\bphi[\s._-]*4\b", name, re.IGNORECASE)):
         return "phi4"
 
     if arch in QWEN_VL_TEXT_ARCHES:
@@ -432,7 +435,7 @@ def detect_architecture(reader: GGUFReader) -> str:
             if re.search(pattern, name_lower):
                 return _mixtral_or(reader, mapped_arch)
         for gguf_arch in sorted(ARCH_MAP, key=len, reverse=True):
-            if gguf_arch in name_lower:
+            if re.search(rf"(?<![a-z0-9]){re.escape(gguf_arch)}(?![a-z0-9])", name_lower):
                 return _mixtral_or(reader, gguf_arch)
     return "unknown"
 
@@ -807,10 +810,20 @@ def build_config(
         else:
             _warn(key, value)
 
+    def _first_int(suffix: str) -> int | None:
+        val = get_metadata_int(reader, f"{arch}.{suffix}")
+        if val is not None:
+            return val
+        return get_metadata_int(reader, f"llama.{suffix}")
+
+    def _first_float(suffix: str) -> float | None:
+        val = get_metadata_float(reader, f"{arch}.{suffix}")
+        if val is not None:
+            return val
+        return get_metadata_float(reader, f"llama.{suffix}")
+
     # --- Basic params ---
-    vocab_size = get_metadata_int(reader, "llama.vocab_size") or get_metadata_int(
-        reader, f"{arch}.vocab_size"
-    )
+    vocab_size = _first_int("vocab_size")
 
     # If vocab_size not in metadata, infer from tokenizer tokens
     if vocab_size is None:
@@ -821,23 +834,17 @@ def build_config(
             vocab_size = 32000
             _dimension("vocab_size", 32000)
 
-    hidden_size = get_metadata_int(reader, "llama.embedding_length") or get_metadata_int(
-        reader, f"{arch}.embedding_length"
-    )
+    hidden_size = _first_int("embedding_length")
     if hidden_size is None:
         hidden_size = 4096
         _dimension("embedding_length", 4096)
 
-    num_layers = get_metadata_int(reader, "llama.block_count") or get_metadata_int(
-        reader, f"{arch}.block_count"
-    )
+    num_layers = _first_int("block_count")
     if num_layers is None:
         num_layers = 32
         _dimension("block_count", 32)
 
-    num_heads = get_metadata_int(reader, "llama.attention.head_count") or get_metadata_int(
-        reader, f"{arch}.attention.head_count"
-    )
+    num_heads = _first_int("attention.head_count")
     if num_heads is None:
         num_heads = 32
         _dimension("head_count", 32)
@@ -846,14 +853,13 @@ def build_config(
         raise ValueError(
             "GGUF metadata is missing required model dimensions: "
             + ", ".join(missing_keys)
-            + f" (looked for 'llama.<key>' and '{arch}.<key>'). "
+            + f" (looked for '{arch}.<key>' and 'llama.<key>'). "
             "Refusing to guess values during conversion; re-export the file with "
             "llama.cpp's converter, or call build_config(strict=False) to inspect it anyway."
         )
 
-    num_kv_heads = get_metadata_int(
-        reader, "llama.attention.head_count_kv"
-    ) or get_metadata_int(reader, f"{arch}.attention.head_count_kv") or num_heads
+    num_kv_heads_meta = _first_int("attention.head_count_kv")
+    num_kv_heads = num_heads if num_kv_heads_meta is None else num_kv_heads_meta
 
     # MoE: expert feed-forward length may differ from shared FFN
     if arch in (
@@ -865,36 +871,28 @@ def build_config(
         "dbrx",
         "grok-1",
     ):
-        ffn_size = get_metadata_int(
-            reader, f"{arch}.expert_feed_forward_length"
-        ) or get_metadata_int(reader, f"{arch}.feed_forward_length") or (hidden_size * 4)
+        expert_ffn = get_metadata_int(reader, f"{arch}.expert_feed_forward_length")
+        if expert_ffn is None:
+            expert_ffn = get_metadata_int(reader, f"{arch}.feed_forward_length")
+        ffn_size = hidden_size * 4 if expert_ffn is None else expert_ffn
         # Shared expert FFN (if present)
-        shared_ffn_size = get_metadata_int(
-            reader, f"{arch}.expert_shared_feed_forward_length"
-        ) or ffn_size
+        shared_ffn = get_metadata_int(reader, f"{arch}.expert_shared_feed_forward_length")
+        shared_ffn_size = ffn_size if shared_ffn is None else shared_ffn
     else:
-        fallback_ffn = get_metadata_int(
-            reader, "llama.feed_forward_length"
-        ) or get_metadata_int(reader, f"{arch}.feed_forward_length")
+        fallback_ffn = _first_int("feed_forward_length")
         ffn_size = hidden_size * 4 if fallback_ffn is None else fallback_ffn
         shared_ffn_size = ffn_size
 
-    ctx_length = get_metadata_int(reader, "llama.context_length") or get_metadata_int(
-        reader, f"{arch}.context_length"
-    )
+    ctx_length = _first_int("context_length")
     if ctx_length is None:
         ctx_length = 4096
         _warn("context_length", 4096)
 
-    rope_theta = get_metadata_float(reader, "llama.rope.freq_base") or get_metadata_float(
-        reader, f"{arch}.rope.freq_base"
-    )
+    rope_theta = _first_float("rope.freq_base")
     if rope_theta is None:
         rope_theta = 10000.0
 
-    norm_eps = get_metadata_float(
-        reader, "llama.attention.layer_norm_rms_epsilon"
-    ) or get_metadata_float(reader, f"{arch}.attention.layer_norm_rms_epsilon")
+    norm_eps = _first_float("attention.layer_norm_rms_epsilon")
     if norm_eps is None:
         norm_eps = 1e-6
 
@@ -2559,7 +2557,14 @@ def _quantize_affine_4bit(
     codes = q.reshape(*leading_shape, cols // 8, 8).astype(np.uint32)
     shifts = np.arange(8, dtype=np.uint32) * 4
     packed = np.bitwise_or.reduce(codes << shifts, axis=-1)
-    return packed, safe_scales.astype(floating_dtype), mins.astype(floating_dtype)
+    out_scales = safe_scales.astype(floating_dtype)
+    out_mins = mins.astype(floating_dtype)
+    if not (np.isfinite(out_scales).all() and np.isfinite(out_mins).all()):
+        label = tensor_name or "<unnamed tensor>"
+        raise ValueError(
+            f"Quantization scales/biases for {label} overflowed {floating_dtype}"
+        )
+    return packed, out_scales, out_mins
 
 
 def _finalize_safetensor_shards(output_dir: Path, total_bytes_out: int) -> tuple[int, int]:
@@ -2923,7 +2928,14 @@ def _check_preserve_viability(reader: GGUFReader) -> None:
         if str(tensor.name) == "rope_freqs.weight":
             continue
         qtype = tensor.tensor_type
-        type_name = str(getattr(qtype, "name", qtype))
+        raw_name = getattr(qtype, "name", None)
+        if isinstance(raw_name, str):
+            type_name = raw_name
+        else:
+            try:
+                type_name = GGMLQuantizationType(int(qtype)).name
+            except (TypeError, ValueError):
+                type_name = str(qtype)
         if type_name in floats:
             continue
         shape = tuple(int(dim) for dim in reversed(tuple(tensor.shape)))
@@ -3308,12 +3320,20 @@ def _convert_preserved(
         print(f"❌ Preserve conversion failed: {error}")
         return False
 
+    preserve_gate = report["preserve"]["gate"]
+    weight_status = report.get("fidelity", {}).get("weight", {}).get("status", "not_run")
+    if weight_audit:
+        if preserve_gate != "pass" or weight_status == "fail":
+            print("❌ Refusing to keep an artifact whose preserved or float weights failed audit.")
+            return False
+    else:
+        if preserve_gate == "fail" or weight_status == "fail":
+            print("❌ Refusing to keep an artifact whose weights failed audit.")
+            return False
+
     config["quantization"] = _preserve_quantization_config(report)
     with open(output_path / "config.json", "w") as handle:
         json.dump(config, handle, indent=2)
-    if report["preserve"]["gate"] != "pass":
-        print("❌ Refusing to keep an artifact whose preserved weights moved.")
-        return False
     return True
 
 
@@ -3739,7 +3759,13 @@ def convert(
             return False
         shard_options["max_shard_bytes"] = max_shard_bytes
 
-    output_path = Path(output_dir)
+    output_path = Path(output_dir).resolve()
+    if output_path == output_path.parent:
+        print(f"❌ Refusing to replace filesystem root: {output_path}")
+        return False
+    if output_path.is_symlink():
+        print(f"❌ Output path must not be a symlink: {output_path}")
+        return False
     if output_path.exists() and (
         not output_path.is_dir() or any(output_path.iterdir())
     ):
@@ -3750,13 +3776,11 @@ def convert(
         if not output_path.is_dir():
             print(f"❌ Output path exists and is not a directory: {output_path}")
             return False
-        _LOG.warning("replacing non-empty output directory %s (--force)", output_path)
-        print(f"ℹ --force: replacing existing contents of {output_path}")
-        for entry in output_path.iterdir():
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+        if output_path == Path.cwd().resolve():
+            print(f"❌ Refusing to replace the current working directory with --force: {output_path}")
+            return False
+        _LOG.warning("will replace non-empty output directory %s after staging (--force)", output_path)
+        print(f"ℹ --force: will replace {output_path} once staged conversion succeeds")
 
     _LOG.info(
         "convert start: input=%s output=%s dtype=%s quant_source=%s",
@@ -3770,6 +3794,26 @@ def convert(
     fp_output_path = staging_path / "fp"
     quantized_output_path = staging_path / "quantized"
     direct_quantized_output_path = staging_path / "direct-quantized"
+
+    def _promote_staged(stage: Path) -> None:
+        backup_path: Path | None = None
+        if output_path.exists():
+            if force and any(output_path.iterdir()):
+                backup_path = Path(
+                    tempfile.mkdtemp(prefix=f".{output_path.name}.bak.", dir=output_path.parent)
+                )
+                backup_path.rmdir()
+                output_path.replace(backup_path)
+            else:
+                output_path.rmdir()
+        try:
+            stage.replace(output_path)
+        except Exception:
+            if backup_path is not None and backup_path.exists() and not output_path.exists():
+                backup_path.replace(output_path)
+            raise
+        if backup_path is not None and backup_path.exists():
+            shutil.rmtree(backup_path)
 
     try:
         from .vlm import convert_vlm, is_vlm
@@ -3861,9 +3905,7 @@ def convert(
             except Exception as error:  # noqa: BLE001
                 print(f"❌ VLM conversion failed: {error}")
                 return False
-            if output_path.exists():
-                output_path.rmdir()
-            fp_output_path.replace(output_path)
+            _promote_staged(fp_output_path)
             print(f"✅ VLM conversion complete: {output_path}")
             return True
         if mixed_precision and not (quantize and direct_quant):
@@ -3951,9 +3993,7 @@ def convert(
                 _carry_report_forward(fp_output_path, quantized_output_path)
                 final_stage_path = quantized_output_path
 
-        if output_path.exists():
-            output_path.rmdir()
-        final_stage_path.replace(output_path)
+        _promote_staged(final_stage_path)
         _LOG.info("convert finished: %s", output_path)
         return True
     finally:
@@ -4001,7 +4041,17 @@ def package_mlx_directory(model_dir: str, output_bundle: str | None = None) -> b
         print(f"❌ Output bundle already exists: {bundle_path}")
         return False
 
-    files = sorted(p for p in model_path.rglob("*") if p.is_file())
+    resolved_model_path = model_path.resolve()
+    files: list[Path] = []
+    for candidate in sorted(model_path.rglob("*")):
+        if candidate.is_symlink():
+            print(f"❌ Refusing to package symlink inside model directory: {candidate}")
+            return False
+        if candidate.is_file():
+            if not candidate.resolve().is_relative_to(resolved_model_path):
+                print(f"❌ File escapes model directory: {candidate}")
+                return False
+            files.append(candidate)
     if not files:
         print(f"❌ MLX model directory is empty: {model_path}")
         return False
@@ -4026,10 +4076,17 @@ def package_mlx_directory(model_dir: str, output_bundle: str | None = None) -> b
     }
 
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for entry in manifest_files:
-            zf.write(model_path / entry["path"], arcname=entry["path"])
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{bundle_path.name}.", suffix=".tmp", dir=bundle_path.parent)
+    os.close(fd)
+    tmp_bundle = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for entry in manifest_files:
+                zf.write(model_path / entry["path"], arcname=entry["path"])
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        tmp_bundle.replace(bundle_path)
+    finally:
+        tmp_bundle.unlink(missing_ok=True)
 
     bundle_sha = _sha256_file(bundle_path)
     sha_path = bundle_path.with_suffix(bundle_path.suffix + ".sha256")
@@ -4048,6 +4105,9 @@ def package_mlx_directory(model_dir: str, output_bundle: str | None = None) -> b
     return True
 
 
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
 def verify_mlx_bundle(bundle_path: str) -> bool:
     """Verify a .mlx bundle against its embedded manifest and optional sidecar SHA."""
     path = Path(bundle_path)
@@ -4057,12 +4117,26 @@ def verify_mlx_bundle(bundle_path: str) -> bool:
 
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            names = set(zf.namelist())
+            infos = zf.infolist()
+            raw_names = [info.filename for info in infos]
+            names = set(raw_names)
+            if len(raw_names) != len(names):
+                print("❌ Archive contains duplicate member names")
+                return False
             if "manifest.json" not in names:
                 print("❌ Missing manifest.json in bundle")
                 return False
 
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            manifest_info = zf.getinfo("manifest.json")
+            if manifest_info.file_size > _MAX_MANIFEST_BYTES:
+                print(f"❌ manifest.json exceeds size limit ({manifest_info.file_size} bytes)")
+                return False
+            with zf.open(manifest_info) as mf:
+                manifest_raw = mf.read(_MAX_MANIFEST_BYTES + 1)
+            if len(manifest_raw) > _MAX_MANIFEST_BYTES:
+                print("❌ manifest.json expanded past size limit")
+                return False
+            manifest = json.loads(manifest_raw.decode("utf-8"))
             if not isinstance(manifest, dict):
                 print("❌ Invalid manifest format: manifest.json must be an object")
                 return False
@@ -4120,29 +4194,41 @@ def verify_mlx_bundle(bundle_path: str) -> bool:
                 if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
                     print(f"❌ Invalid manifest entry sha256 for {rel_path}: {expected_sha}")
                     return False
+                if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
+                    print(f"❌ Invalid manifest entry size for {rel_path}: {expected_size}")
+                    return False
+                hasher = hashlib.sha256()
+                actual_size = 0
                 with zf.open(rel_path) as f:
-                    data = f.read()
-                actual_sha = _sha256_bytes(data)
-                actual_size = len(data)
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        actual_size += len(chunk)
+                        if actual_size > expected_size:
+                            print(f"❌ Size mismatch for {rel_path}: exceeded expected {expected_size} bytes")
+                            return False
+                        hasher.update(chunk)
+                actual_sha = hasher.hexdigest()
+                if actual_size != expected_size:
+                    print(f"❌ Size mismatch for {rel_path}: expected {expected_size}, got {actual_size}")
+                    return False
                 if actual_sha != expected_sha:
                     print(f"❌ SHA-256 mismatch for {rel_path}")
                     print(f"   expected: {expected_sha}")
                     print(f"   actual:   {actual_sha}")
                     return False
-                if expected_size is not None:
-                    if not isinstance(expected_size, int) or isinstance(expected_size, bool):
-                        print(f"❌ Invalid manifest entry size for {rel_path}: {expected_size}")
-                        return False
-                    if expected_size != actual_size:
-                        print(f"❌ Size mismatch for {rel_path}: expected {expected_size}, got {actual_size}")
-                        return False
     except (OSError, zipfile.BadZipFile, json.JSONDecodeError, TypeError, ValueError) as error:
         print(f"❌ Bundle verification failed: {error}")
         return False
 
     sidecar_path = path.with_suffix(path.suffix + ".sha256")
     if sidecar_path.exists():
-        line = sidecar_path.read_text(encoding="utf-8").strip()
+        try:
+            line = sidecar_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"❌ Could not read sidecar hash file {sidecar_path}: {error}")
+            return False
         match = re.fullmatch(r"([0-9a-f]{64})(?:\s{2}.+)?", line)
         if not match:
             print(f"❌ Invalid sidecar hash format: {sidecar_path}")
