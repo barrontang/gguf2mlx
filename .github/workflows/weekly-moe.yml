@@ -28,7 +28,7 @@ jobs:
 
   moe-e2e:
     if: vars.GGUF2MLX_MOE_MODELS != ''
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 180
     env:
       GGUF2MLX_RUN_E2E: "1"
