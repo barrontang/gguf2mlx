@@ -1,0 +1,2 @@
+gradio>=5.0.0
+gguf2mlx[publish]>=2.2.0

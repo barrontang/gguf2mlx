@@ -121,6 +121,7 @@ jobs:
       destination_repo: your-org/your-model-MLX
       private: true
       quantize: false
+      quant_source: preserve  # or 'requant' for FP16; preserve runs on ubuntu-latest
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 ```
@@ -158,17 +159,41 @@ a GitHub workflow.
   license metadata and includes a provenance JSON with source, version, and
   precision. Check redistribution rights and the generated card before making
   a model public; conversion does not change its license.
-- FP16 is the default. `quantize: true` explicitly enables **lossy** affine 4-bit
-  direct quantization with group size 64; it is not bit-exact preservation of
-  GGUF quantization. (The CLI also exposes `--quant-source preserve`; the
-  workflow does not, because mixing preserved widths into a public artifact is
-  a deliberate per-model decision.) Failed downloads or conversions do not publish artifacts.
+- FP16 is the default (`quant_source: requant`, `quantize: false`).
+  `quant_source: preserve` re-expresses supported GGUF blocks (`Q4_0`, `Q4_1`,
+  `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) on MLX's 32-value affine grid
+  using NumPy only — so it runs on **`ubuntu-latest`** without needing a macOS
+  runner or re-quantizing. `quantize: true` explicitly enables **lossy** affine
+  4-bit direct quantization with group size 64 on `macos-15` (and cannot be
+  combined with `quant_source: preserve`). Failed downloads or conversions do
+  not publish artifacts.
 - New HF repositories are private by default. `private` does **not** change the
   visibility of an existing repository. Each upload commits the converted
   folder together; reruns update matching files but do not delete stale remote
   shards. Prefer a fresh destination for a different model/layout, and never
   use the source GGUF repository as the destination. Publications to the same
   destination are serialized within the calling GitHub repository.
+
+## One-click Hugging Face Space (`spaces/gguf2mlx-publisher`)
+
+A lightweight Gradio Space lives in `spaces/gguf2mlx-publisher/` for community
+users who prefer a browser UI over the CLI:
+
+- Uses **Hugging Face OAuth** (`hf_oauth: true` with `read-repos` and
+  `write-repos` scopes) — users sign in directly rather than pasting raw tokens.
+- Defaults to **`--quant-source preserve`** so conversion runs on Linux
+  `cpu-basic` hardware without Apple Silicon.
+- Gates invalid repo IDs, missing split shards, non-affine GGUF types
+  (`IQ*`, `Q2_K`, `Q3_K`), and checkpoints over `GGUF2MLX_SPACE_MAX_BYTES`
+  (default `4.5 GiB`) **before downloading any weights**.
+
+Deploy it to your Hugging Face namespace:
+
+```bash
+huggingface-cli upload your-org/gguf2mlx-publisher spaces/gguf2mlx-publisher --repo-type space
+```
+
+## PyPI releases
 
 Keep the versions in `pyproject.toml` and `src/gguf2mlx/__init__.py` identical.
 Merge the release changes, then run **Actions → Publish to PyPI → Run workflow**
