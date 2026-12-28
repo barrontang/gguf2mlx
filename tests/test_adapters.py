@@ -197,3 +197,90 @@ def test_custom_hybrid_moe_adapter_converts_end_to_end(tmp_path: Path) -> None:
         assert "model.layers.0.mlp.switch_mlp.gate_proj.weight" in keys
     finally:
         DEFAULT_REGISTRY.unregister(arch_id)
+
+
+@pytest.mark.parametrize("arch_id", ["qwen2moe", "qwen3moe"])
+def test_moe_preserve_reuses_3d_expert_codes_and_protects_router(
+    tmp_path: Path, arch_id: str
+) -> None:
+    """MoE preserve keeps 3D stacked experts quantized and keeps the router in float."""
+    from gguf.constants import GGMLQuantizationType
+    from gguf.quants import quantize
+
+    gguf_path = tmp_path / f"{arch_id}.gguf"
+    out_dir = tmp_path / f"{arch_id}_preserved"
+
+    hidden, inter, experts = 256, 256, 2
+    writer = GGUFWriter(str(gguf_path), arch_id)
+    writer.add_name(f"Synthetic {arch_id}")
+    writer.add_uint32(f"{arch_id}.vocab_size", 32)
+    writer.add_uint32(f"{arch_id}.embedding_length", hidden)
+    writer.add_uint32(f"{arch_id}.block_count", 1)
+    writer.add_uint32(f"{arch_id}.attention.head_count", 4)
+    writer.add_uint32(f"{arch_id}.attention.head_count_kv", 4)
+    writer.add_uint32(f"{arch_id}.feed_forward_length", inter)
+    writer.add_uint32(f"{arch_id}.expert_feed_forward_length", inter)
+    writer.add_uint32(f"{arch_id}.expert_count", experts)
+    writer.add_uint32(f"{arch_id}.expert_used_count", 1)
+    writer.add_uint32(f"{arch_id}.context_length", 128)
+    writer.add_token_list([f"t{i}" for i in range(32)])
+
+    rng = np.random.default_rng(11)
+    q40 = GGMLQuantizationType.Q4_0
+    q80 = GGMLQuantizationType.Q8_0
+
+    writer.add_tensor(
+        "token_embd.weight",
+        quantize(rng.standard_normal((32, hidden)).astype(np.float32), q80),
+        raw_dtype=q80,
+    )
+    writer.add_tensor("output_norm.weight", np.ones((hidden,), dtype=np.float32))
+    writer.add_tensor("blk.0.attn_norm.weight", np.ones((hidden,), dtype=np.float32))
+    writer.add_tensor("blk.0.ffn_norm.weight", np.ones((hidden,), dtype=np.float32))
+    writer.add_tensor(
+        "blk.0.attn_q.weight",
+        quantize(rng.standard_normal((hidden, hidden)).astype(np.float32), q40),
+        raw_dtype=q40,
+    )
+    # Router quantized in source GGUF must be kept in float16, not quantized.
+    writer.add_tensor(
+        "blk.0.ffn_gate_inp.weight",
+        quantize(rng.standard_normal((experts, hidden)).astype(np.float32), q80),
+        raw_dtype=q80,
+    )
+    # 3D stacked experts: [experts, inter, hidden]
+    for kind in ("gate", "up", "down"):
+        arr = rng.standard_normal((experts, inter, hidden)).astype(np.float32)
+        writer.add_tensor(
+            f"blk.0.ffn_{kind}_exps.weight",
+            quantize(arr, q40),
+            raw_dtype=q40,
+        )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+
+    report = json.loads((out_dir / "conversion_report.json").read_text())
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["kept_float16"]["counts"]["moe_router_protected"] == 1
+    assert report["preserve"]["preserved_by_qtype"]["Q4_0"] == 4
+
+    shard = next(out_dir.glob("*.safetensors"))
+    with safe_open(str(shard), framework="numpy") as handle:
+        # Router stays float16 with no scales/biases
+        router = handle.get_tensor("model.layers.0.mlp.gate.weight")
+        assert router.dtype == np.float16
+        assert router.shape == (experts, hidden)
+        assert "model.layers.0.mlp.gate.scales" not in set(handle.keys())
+
+        # Stacked experts keep 3D quantized layout for MLX QuantizedSwitchLinear
+        exp_w = handle.get_tensor("model.layers.0.mlp.switch_mlp.gate_proj.weight")
+        exp_s = handle.get_tensor("model.layers.0.mlp.switch_mlp.gate_proj.scales")
+        exp_b = handle.get_tensor("model.layers.0.mlp.switch_mlp.gate_proj.biases")
+        assert exp_w.dtype == np.uint32
+        assert exp_w.shape == (experts, inter, hidden * 4 // 32)
+        assert exp_s.shape == (experts, inter, hidden // 32)
+        assert exp_b.shape == (experts, inter, hidden // 32)

@@ -60,10 +60,12 @@ def test_workflow_declares_the_expected_call_interface():
         "destination_repo",
         "private",
         "quantize",
+        "quant_source",
         "runner",
         "converter_version",
     }
     assert inputs["quantize"]["default"] is False
+    assert inputs["quant_source"]["default"] == "requant"
     assert inputs["private"]["default"] is True
     assert PARSED[True]["workflow_call"]["secrets"]["HF_TOKEN"]["required"] is True
 
@@ -102,3 +104,13 @@ def test_shell_fails_fast_and_does_not_word_split_caller_text():
         if token == "$extra":
             continue
         assert f'"{token}' in body, f"{token} must be quoted"
+
+
+def test_workflow_exposes_preserve_mode_without_requiring_macos_runner():
+    publish_step = _step("Download, convert, and publish")
+    assert publish_step["env"]["QUANT_SOURCE"] == "${{ inputs.quant_source }}"
+    body = publish_step["run"]
+    assert "--quant-source preserve" in body
+    assert 'quant_source=preserve cannot be combined with quantize=true.' in body
+    # Preserve mode runs on ubuntu-latest because it is NumPy-only.
+    assert JOB["runs-on"] == "${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}"

@@ -1609,9 +1609,15 @@ def _preserve_rotary_heads(
 
 
 def _preserve_skip_reason(
-    shape: tuple[int, ...], qtype: Any
+    shape: tuple[int, ...],
+    qtype: Any,
+    *,
+    allow_stacked_3d: bool = False,
+    protect_router: bool = False,
 ) -> str | None:
     """Why a tensor cannot keep its GGUF codes, or ``None`` if it can."""
+    if protect_router:
+        return "moe_router_protected"
     qname = gguf_codes.qtype_name(qtype)
     if qname is None:
         # A known-but-unmappable type gets its own reason so the report tells a
@@ -1621,15 +1627,17 @@ def _preserve_skip_reason(
         if reason is not None:
             return reason
         return f"{getattr(qtype, 'name', qtype)}_has_no_affine_reexpression"
-    if len(shape) != 2:
+    if len(shape) != 2 and not (allow_stacked_3d and len(shape) == 3):
         return "not_a_matrix"
     block = gguf_codes.block_elements(qtype) or 1
-    if shape[1] % block:
+    if shape[-1] % block:
         return "row_length_not_block_aligned"
     return None
 
 
-def _check_preserve_viability(reader: GGUFReader) -> None:
+def _check_preserve_viability(
+    reader: GGUFReader, *, allow_stacked_3d: bool = False
+) -> None:
     """Refuse a preserve run that cannot deliver what the mode promises.
 
     ``preserve`` exists so a converted artifact stays near the size of the GGUF
@@ -1663,7 +1671,14 @@ def _check_preserve_viability(reader: GGUFReader) -> None:
         if type_name in floats:
             continue
         shape = tuple(int(dim) for dim in reversed(tuple(tensor.shape)))
-        if _preserve_skip_reason(shape, qtype) is None:
+        if _preserve_skip_reason(
+            shape,
+            qtype,
+            allow_stacked_3d=allow_stacked_3d,
+            protect_router=(
+                allow_stacked_3d and classify_tensor(str(tensor.name)) == "router"
+            ),
+        ) is None:
             preservable += int(tensor.n_bytes)
         else:
             unexpressible[type_name] = unexpressible.get(type_name, 0) + int(tensor.n_bytes)
@@ -1728,7 +1743,11 @@ def extract_and_convert_weights_preserve(
     if max_shard_bytes is None:
         max_shard_bytes = PRESERVE_DEFAULT_MAX_SHARD_BYTES
 
-    _check_preserve_viability(reader)
+    adapter = DEFAULT_REGISTRY.get(arch)
+    allow_stacked_3d = bool(
+        adapter is not None and adapter.moe is not None and adapter.moe.stacked_experts
+    )
+    _check_preserve_viability(reader, allow_stacked_3d=allow_stacked_3d)
 
     float_layout: dict[str, dict[str, str]] = {}
     preserve_plan: dict[str, dict[str, Any]] = {}
@@ -1755,11 +1774,19 @@ def extract_and_convert_weights_preserve(
             qtype_key = qname or str(getattr(qtype, "name", qtype))
             qtype_counts[qtype_key] = qtype_counts.get(qtype_key, 0) + 1
 
-            skip = _preserve_skip_reason(shape, qtype)
+            is_router = allow_stacked_3d and classify_tensor(gguf_name, name) == "router"
+            skip = _preserve_skip_reason(
+                shape,
+                qtype,
+                allow_stacked_3d=allow_stacked_3d,
+                protect_router=is_router,
+            )
             mapped = None
             tier = "exact"
             if skip is None:
-                mapped = gguf_codes.map_tensor(tensor.data, qtype, shape)
+                mapped = gguf_codes.map_tensor(
+                    tensor.data, qtype, shape, allow_3d=allow_stacked_3d
+                )
                 if not mapped.exact:
                     # Structural, bounded inexactness (Q6_K on a 32-wide grid).
                     # Emit it at the requested width instead of dropping to
@@ -1802,7 +1829,7 @@ def extract_and_convert_weights_preserve(
                     "qtype": str(qname or mapped.qtype),
                     "bits": int(mapped.bits),
                     "group_size": int(mapped.group_size),
-                    "shape": [int(shape[0]), int(shape[1])],
+                    "shape": [int(dim) for dim in shape],
                     "rows": "rotary" if heads else "identity",
                     "heads": int(heads or 0),
                     "tier": tier,

@@ -36,6 +36,10 @@ on:
         description: Opt in to lossy affine 4-bit direct quantization instead of FP16
         default: false
         type: boolean
+      quant_source:
+        description: Quantization source mode ('requant' for FP16/direct-quant, or 'preserve' to reuse GGUF blocks on Linux)
+        default: requant
+        type: string
       runner:
         description: macOS Apple Silicon runner used only when quantize is true
         default: macos-15
@@ -89,11 +93,26 @@ jobs:
           DESTINATION_REPO: ${{ inputs.destination_repo }}
           PRIVATE: ${{ inputs.private }}
           QUANTIZE: ${{ inputs.quantize }}
+          QUANT_SOURCE: ${{ inputs.quant_source }}
         run: |
           set -euo pipefail
-          # Both values are booleans rendered by GitHub, never caller text.
+          # Boolean and enum values are validated before adding literal flags.
           extra=""
           if [ "$PRIVATE" = "true" ]; then extra="$extra --private"; else extra="$extra --no-private"; fi
+          case "$QUANT_SOURCE" in
+            requant) ;;
+            preserve)
+              if [ "$QUANTIZE" = "true" ]; then
+                echo "quant_source=preserve cannot be combined with quantize=true."
+                exit 1
+              fi
+              extra="$extra --quant-source preserve"
+              ;;
+            *)
+              echo "Unsupported quant_source: must be 'requant' or 'preserve'."
+              exit 1
+              ;;
+          esac
           if [ "$QUANTIZE" = "true" ]; then extra="$extra --quantize"; fi
           # shellcheck disable=SC2086 # intentional word splitting of literal flags
           gguf2mlx publish \

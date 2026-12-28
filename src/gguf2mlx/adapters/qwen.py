@@ -236,6 +236,7 @@ class Qwen2MoEAdapter(ModelAdapter):
         shared_expert_prefix="mlp.shared_expert",
         shared_expert_gate="mlp.shared_expert_gate.weight",
     )
+    preserve = PreservePolicy(supported=True)
 
     def override_config(
         self,
@@ -306,6 +307,18 @@ class Qwen2MoEAdapter(ModelAdapter):
             return f"model.layers.{layer}.mlp.{suffix}"
         return map_llama_tensor_name(gguf_name)
 
+    def restore_tensor(
+        self, gguf_name: str, arr: np.ndarray, arch: str
+    ) -> np.ndarray:
+        if re.fullmatch(r"blk\.\d+\.ffn_gate_inp_shexp\.weight", gguf_name):
+            return arr.reshape(1, -1)
+        return arr
+
+    def restore_layout(self, gguf_name: str, arch: str) -> str:
+        if re.fullmatch(r"blk\.\d+\.ffn_gate_inp_shexp\.weight", gguf_name):
+            return "reshaped"
+        return "identity"
+
     def plan_tensor_emit(
         self,
         gguf_name: str,
@@ -314,8 +327,6 @@ class Qwen2MoEAdapter(ModelAdapter):
         state: TransformState,
     ) -> list[tuple[str, np.ndarray]]:
         arr = self.restore_tensor(gguf_name, arr, arch)
-        if re.fullmatch(r"blk\.\d+\.ffn_gate_inp_shexp\.weight", gguf_name):
-            arr = arr.reshape(1, -1)
         return [(self.map_tensor_name_checked(gguf_name, arch), arr)]
 
 
@@ -332,6 +343,7 @@ class Qwen3MoEAdapter(ModelAdapter):
         router_target="mlp.gate.weight",
         experts_target_prefix="mlp.switch_mlp",
     )
+    preserve = PreservePolicy(supported=True)
 
     def override_config(
         self,

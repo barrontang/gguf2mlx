@@ -151,6 +151,8 @@ PRESERVE_ARCHES = frozenset({
     "llama",
     "qwen2",
     "qwen3",
+    "qwen2moe",
+    "qwen3moe",
     "mistral",
     # Dense Qwen3.5 uses the same linear tensors plus SSM parameters. The SSM
     # vectors and convolution are not matrices and therefore stay in float;
@@ -274,8 +276,11 @@ class MappingResult:
     details: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def shape(self) -> tuple[int, int]:
-        return (int(self.scales.shape[0]), int(self.scales.shape[1]) * self.group_size)
+    def shape(self) -> tuple[int, ...]:
+        return (
+            *(int(d) for d in self.scales.shape[:-1]),
+            int(self.scales.shape[-1]) * self.group_size,
+        )
 
 
 def qtype_name(qtype: Any) -> str | None:
@@ -454,21 +459,28 @@ def affine_decode(
     biases = np.asarray(biases)
     if group_size <= 0:
         raise ValueError(f"group_size must be positive, got {group_size}")
-    if scales.shape != biases.shape or scales.ndim != 2:
+    if scales.shape != biases.shape or scales.ndim not in (2, 3):
         raise ValueError(
-            f"scales{scales.shape} and biases{biases.shape} must be 2-D and equal in shape"
+            f"scales{scales.shape} and biases{biases.shape} must be 2-D or 3-D and equal in shape"
         )
-    if packed.ndim != 2:
-        raise ValueError(f"packed must be 2-D, got shape {packed.shape}")
-    rows = scales.shape[0]
-    n_groups = int(scales.shape[1])
+    if packed.ndim != scales.ndim:
+        raise ValueError(
+            f"packed must be {scales.ndim}-D to match scales, got shape {packed.shape}"
+        )
+    lead = scales.shape[:-1]
+    if packed.shape[:-1] != lead:
+        raise ValueError(f"packed has leading shape {packed.shape[:-1]} but scales have {lead}")
+    n_groups = int(scales.shape[-1])
     cols = n_groups * group_size
-    if packed.shape[0] != rows:
-        raise ValueError(f"packed has {packed.shape[0]} rows but scales have {rows}")
-    codes = unpack_codes(packed, bits, cols).astype(np.float32).reshape(rows, n_groups, group_size)
-    scale = scales.astype(np.float32)[..., None]
-    bias = biases.astype(np.float32)[..., None]
-    return (codes * scale + bias).reshape(rows, cols)
+    flat_rows = int(np.prod(lead))
+    codes = (
+        unpack_codes(packed.reshape(flat_rows, packed.shape[-1]), bits, cols)
+        .astype(np.float32)
+        .reshape(flat_rows, n_groups, group_size)
+    )
+    scale = scales.astype(np.float32).reshape(flat_rows, n_groups, 1)
+    bias = biases.astype(np.float32).reshape(flat_rows, n_groups, 1)
+    return (codes * scale + bias).reshape(*lead, cols)
 
 
 # ---------------------------------------------------------------------------
@@ -943,17 +955,21 @@ def refit_tensor_to_affine(
     if bits not in (4, 6, 8):
         raise ValueError(f"unsupported MLX affine bit-width: {bits}")
     array = np.ascontiguousarray(values, dtype=np.float32)
-    if array.ndim != 2 or array.shape[1] % AFFINE_GROUP_SIZE:
+    if array.ndim not in (2, 3) or array.shape[-1] % AFFINE_GROUP_SIZE:
         raise ValueError(
-            f"affine refit needs a 2-D tensor with a row length that is a "
+            f"affine refit needs a 2-D or 3-D tensor with a row length that is a "
             f"multiple of {AFFINE_GROUP_SIZE}, got {array.shape}"
         )
-    rows, cols = array.shape
+    lead = array.shape[:-1]
+    cols = int(array.shape[-1])
+    rows = int(np.prod(lead))
+    if array.ndim == 3:
+        array = array.reshape(rows, cols)
     if rows == 0 or cols == 0:
         return MappingResult(
-            packed=np.empty((rows, cols * bits // 32), dtype=np.uint32),
-            scales=np.empty((rows, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
-            biases=np.empty((rows, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
+            packed=np.empty((*lead, cols * bits // 32), dtype=np.uint32),
+            scales=np.empty((*lead, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
+            biases=np.empty((*lead, cols // AFFINE_GROUP_SIZE), dtype=floating_dtype),
             bits=bits,
             group_size=AFFINE_GROUP_SIZE,
             qtype=f"AFFINE{bits}",
@@ -987,9 +1003,9 @@ def refit_tensor_to_affine(
     scales = scale_parts[0] if len(scale_parts) == 1 else np.concatenate(scale_parts)
     biases = bias_parts[0] if len(bias_parts) == 1 else np.concatenate(bias_parts)
     return MappingResult(
-        packed=packed,
-        scales=scales.astype(floating_dtype),
-        biases=biases.astype(floating_dtype),
+        packed=packed.reshape(*lead, -1),
+        scales=scales.astype(floating_dtype).reshape(*lead, -1),
+        biases=biases.astype(floating_dtype).reshape(*lead, -1),
         bits=bits,
         group_size=AFFINE_GROUP_SIZE,
         qtype=f"AFFINE{bits}",
@@ -1017,15 +1033,31 @@ def map_tensor(
     shape: Any,
     *,
     floating_dtype: str = "float16",
+    allow_3d: bool = False,
 ) -> MappingResult:
-    """Re-express one GGUF tensor, or raise :class:`UnsupportedQuantType`."""
+    """Re-express one GGUF tensor (2-D matrix, or 3-D stacked MoE experts when ``allow_3d=True``)."""
     _validate_floating_dtype(floating_dtype)
     name = qtype_name(qtype)
     if name is None:
         raise UnsupportedQuantType(
             f"no affine re-expression is defined for GGUF block type {qtype!r}"
         )
-    return _MAPPERS[name](raw, shape, floating_dtype=floating_dtype)
+    dims = tuple(int(d) for d in shape)
+    if allow_3d and len(dims) == 3:
+        experts, rows, cols = dims
+        mapped = _MAPPERS[name](raw, (experts * rows, cols), floating_dtype=floating_dtype)
+        return MappingResult(
+            packed=mapped.packed.reshape(experts, rows, -1),
+            scales=mapped.scales.reshape(experts, rows, -1),
+            biases=mapped.biases.reshape(experts, rows, -1),
+            bits=mapped.bits,
+            group_size=mapped.group_size,
+            qtype=mapped.qtype,
+            exact=mapped.exact,
+            inexact_groups=mapped.inexact_groups,
+            details=mapped.details,
+        )
+    return _MAPPERS[name](raw, dims, floating_dtype=floating_dtype)
 
 
 def reference_decode(raw: np.ndarray, qtype: Any, shape: Any) -> np.ndarray:
