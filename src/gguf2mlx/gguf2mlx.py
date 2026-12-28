@@ -22,13 +22,46 @@ import warnings
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 from tqdm import tqdm
 
 from . import families, fidelity, tokenizer
-from .families import GEMMA_ARCHES, QWEN35_ARCHES
+from .adapters import DEFAULT_REGISTRY, ExpertStack, TransformState
+from .adapters.gemma import map_gemma_tensor_name as _map_gemma_tensor_name  # noqa: F401
+from .adapters.llama import (
+    expert_metadata as _expert_metadata,
+)
+from .adapters.llama import (
+    map_llama_tensor_name as _map_llama_tensor_name,
+)
+from .adapters.metadata import (
+    get_metadata_array_float,
+    get_metadata_array_int,
+    get_metadata_array_str,
+    get_metadata_bool,
+    get_metadata_bool_array,  # noqa: F401
+    get_metadata_float,
+    get_metadata_int,
+    get_metadata_str,
+)
+from .adapters.mla import (
+    build_glm_dsa_config as _build_glm_dsa_config,  # noqa: F401
+)
+from .adapters.mla import (
+    map_mla_tensor_name as _map_mla_tensor_name,  # noqa: F401
+)
+from .adapters.mla import (
+    reconstruct_kv_b as _reconstruct_kv_b,  # noqa: F401
+)
+from .adapters.phi import (
+    find_phi3_rope_factor_tensors as _find_phi3_rope_factor_tensors,  # noqa: F401
+)
+from .adapters.phi import (
+    map_phi3_tensor_name as _map_phi3_tensor_name,  # noqa: F401
+)
+from .families import GEMMA_ARCHES, QWEN35_ARCHES  # noqa: F401
 from .quantize import gguf_codes
 from .qwen_vl_text import QWEN_VL_TEXT_ARCHES, Qwen3VLTextEncoderConverter
 from .streaming import StreamingShardWriter
@@ -71,125 +104,8 @@ except ImportError:
     pass
 
 # ---------------------------------------------------------------------------
-# GGUF metadata helpers
+# GGUF metadata helpers (re-exported from gguf2mlx.adapters.metadata)
 # ---------------------------------------------------------------------------
-
-
-def get_metadata_str(reader: GGUFReader, key: str) -> str | None:
-    """Extract a string metadata value from GGUF fields."""
-    field = reader.get_field(key)
-    if field is None:
-        return None
-    val = field.contents()
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="replace")
-    return str(val) if val is not None else None
-
-
-def get_metadata_int(reader: GGUFReader, key: str) -> int | None:
-    """Extract an integer metadata value from GGUF fields."""
-    field = reader.get_field(key)
-    if field is None:
-        return None
-    val = field.contents()
-    if val is None:
-        return None
-    if isinstance(val, np.ndarray):
-        return int(val.flat[0]) if val.size > 0 else None
-    if isinstance(val, (list, tuple)):
-        return int(val[0]) if len(val) > 0 else None
-    return int(val)
-
-
-def get_metadata_float(reader: GGUFReader, key: str) -> float | None:
-    """Extract a float metadata value from GGUF fields."""
-    field = reader.get_field(key)
-    if field is None:
-        return None
-    val = field.contents()
-    if val is None:
-        return None
-    if isinstance(val, np.ndarray):
-        return float(val.flat[0]) if val.size > 0 else None
-    if isinstance(val, (list, tuple)):
-        return float(val[0]) if len(val) > 0 else None
-    return float(val)
-
-
-def get_metadata_bool(reader: GGUFReader, key: str) -> bool | None:
-    """Extract a boolean metadata value while preserving an explicit false value."""
-    field = reader.get_field(key)
-    if field is None:
-        return None
-    val = field.contents()
-    if val is None:
-        return None
-    if isinstance(val, np.ndarray):
-        return bool(val.flat[0]) if val.size > 0 else None
-    if isinstance(val, (list, tuple)):
-        return bool(val[0]) if len(val) > 0 else None
-    return bool(val)
-
-
-def get_metadata_array_str(reader: GGUFReader, key: str) -> list[str]:
-    """Extract a string array from GGUF fields (e.g., tokenizer tokens)."""
-    field = reader.get_field(key)
-    if field is None:
-        return []
-    try:
-        vals = field.contents()
-        if isinstance(vals, (list, np.ndarray)):
-            return [
-                v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
-                for v in vals
-            ]
-        return []
-    except (AttributeError, TypeError, ValueError):
-        return []
-
-
-def get_metadata_array_float(reader: GGUFReader, key: str) -> list[float]:
-    """Extract a float array from GGUF metadata."""
-    field = reader.get_field(key)
-    if field is None:
-        return []
-    try:
-        vals = field.contents()
-        if isinstance(vals, (list, np.ndarray)):
-            return [float(v) for v in vals]
-        return []
-    except (AttributeError, TypeError, ValueError):
-        return []
-
-
-def get_metadata_array_int(reader: GGUFReader, key: str) -> list[int]:
-    """Extract an integer array from GGUF fields (e.g., token types)."""
-    field = reader.get_field(key)
-    if field is None:
-        return []
-    try:
-        vals = field.contents()
-        if isinstance(vals, (list, np.ndarray)):
-            return [int(v) for v in vals]
-        return []
-    except (AttributeError, TypeError, ValueError):
-        return []
-
-
-def get_metadata_bool_array(reader: GGUFReader, key: str) -> list[bool] | None:
-    """Extract a boolean array, distinguishing "absent" from "empty"."""
-    field = reader.get_field(key)
-    if field is None:
-        return None
-    try:
-        vals = field.contents()
-    except (AttributeError, TypeError, ValueError):
-        return None
-    if isinstance(vals, np.ndarray):
-        return [bool(v) for v in vals.tolist()]
-    if isinstance(vals, (list, tuple)):
-        return [bool(v) for v in vals]
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -263,45 +179,10 @@ ARCH_MAP: dict[str, str] = {
     "chameleon": "chameleon",
 }
 
-# Architectures whose tensor layouts are explicitly handled below. Other names
-# may be detected for inspection, but conversion must not silently emit an
-# invalid Llama-layout model.
-CONVERTIBLE_ARCHES = {
-    "deepseek2",
-    "deepseek3",
-    "glm-dsa",
-    "glm4moe",
-    "gemma",
-    "gemma2",
-    "gemma3",
-    "gemma4",
-    "llama",
-    "mistral",
-    "mixtral",
-    "phi3",
-    "phi4",
-    "qwen2",
-    "qwen3",
-    "qwen35",
-    "qwen3_5",
-    "qwen3.5",
-    "qwen36",
-    "qwen3_6",
-    "qwen3.6",
-    "qwen38",
-    "qwen3_8",
-    "qwen3.8",
-    "qwen2moe",
-    "qwen3moe",
-    "stablelm",
-    *QWEN_VL_TEXT_ARCHES,
-}
-
-STRICT_ADAPTER_ARCHES = {
-    "gemma", "gemma2", "gemma3", "gemma4", "phi3", "phi4", "qwen3",
-    "qwen35", "qwen3_5", "qwen3.5", "qwen36", "qwen3_6", "qwen3.6",
-    "qwen38", "qwen3_8", "qwen3.8",
-}
+# Architectures whose tensor layouts are explicitly handled by registered
+# ModelAdapter instances in ``gguf2mlx.adapters.DEFAULT_REGISTRY``.
+CONVERTIBLE_ARCHES = DEFAULT_REGISTRY.convertible_arches
+STRICT_ADAPTER_ARCHES = DEFAULT_REGISTRY.strict_arches
 
 # The Qwen/Gemma family sets and the Qwen ``tokenizer.ggml.pre`` aliases live in
 # ``families`` so the tokenizer builders can read them without importing this
@@ -313,29 +194,15 @@ QWEN_PRE_TOKENIZERS = families.QWEN_PRE_TOKENIZERS
 
 PHI_ARCHES = {"phi3", "phi4"}
 SUPPORTED_MLX_LM_Q_GROUP_SIZES = {32, 64, 128}
-MOE_ARCHES = {
-    "qwen2moe", "qwen3moe", "deepseek2", "deepseek3", "glm4moe", "glm-dsa", "mixtral",
-}
+MOE_ARCHES = DEFAULT_REGISTRY.moe_arches
 
 #: GGUF architecture names llama.cpp uses for Mixtral. The expert count in the
 #: metadata, not the name, is what makes the file a Mixtral; see ``_mixtral_or``.
 MIXTRAL_SOURCE_ARCHES = {"llama", "mistral"}
 
-#: Architectures whose attention block is Llama's, tensor for tensor. Mixtral
-#: belongs here because llama.cpp only *adds* the MoE block: the Q/K rotary
-#: row-interleave and the KV head count are the Llama ones, so anything gated on
-#: ``arch == "llama"`` has to include it or the attention weights come out
-#: permuted.
-LLAMA_ATTENTION_ARCHES = {"llama", "mixtral"}
-DIRECT_QUANT_SUPPORTED_ARCHES = {
-    "llama",
-    "gemma",
-    "mistral",
-    "qwen2",
-    "stablelm",
-    *QWEN_VL_TEXT_ARCHES,
-    *MOE_ARCHES,
-}
+#: Architectures whose attention block is Llama's, tensor for tensor.
+LLAMA_ATTENTION_ARCHES = DEFAULT_REGISTRY.llama_attention_arches
+DIRECT_QUANT_SUPPORTED_ARCHES = DEFAULT_REGISTRY.direct_quant_arches
 DIRECT_QUANT_SUPPORTED_SOURCE_QTYPES = {
     2,   # Q4_0
     3,   # Q4_1
@@ -357,7 +224,7 @@ DIRECT_QUANT_DEFAULT_MAX_SHARD_BYTES = 256 * 1024 * 1024
 #: GGUF to float, then quantize from scratch. ``preserve`` re-expresses the
 #: source blocks on MLX's affine grid instead (see quantize/gguf_codes.py).
 QUANT_SOURCE_CHOICES = ("requant", "preserve")
-PRESERVE_SOURCE_ARCHES = gguf_codes.PRESERVE_ARCHES
+PRESERVE_SOURCE_ARCHES = DEFAULT_REGISTRY.preserve_arches
 PRESERVE_DEFAULT_MAX_SHARD_BYTES = int(4.5 * 1024**3)
 
 _ROUTER_PATTERNS = (
@@ -459,23 +326,14 @@ def _mixtral_or(reader: GGUFReader, arch: str) -> str:
     return arch
 
 
-def _expert_metadata(reader: GGUFReader, arch: str, key: str) -> int | None:
-    """Read an expert KV from the architecture, falling back to the llama one.
-
-    llama.cpp has no ``mixtral`` namespace: Mixtral's expert count lives under
-    ``llama.expert_count`` even though the internal architecture name is
-    ``mixtral``. Keeping that fallback in one place is what lets the rest of the
-    code say ``f"{arch}.{key}"`` for architectures that do own their namespace.
-    """
-    return get_metadata_int(reader, f"{arch}.{key}") or get_metadata_int(
-        reader, f"llama.{key}",
-    )
-
-
 def classify_architecture(reader: GGUFReader, arch: str | None = None) -> str:
     """Classify a GGUF tensor layout as dense, MoE, or hybrid."""
     arch = arch or detect_architecture(reader)
     tensor_names = [tensor.name for tensor in reader.tensors]
+    adapter = DEFAULT_REGISTRY.get(arch)
+    is_moe_arch = (
+        adapter.is_moe_arch() if adapter is not None else arch in MOE_ARCHES
+    )
 
     has_experts = any(
         any(pattern in name for pattern in _EXPERT_PATTERNS)
@@ -486,9 +344,9 @@ def classify_architecture(reader: GGUFReader, arch: str | None = None) -> str:
         re.search(r"ffn_(gate|up|down)\.weight$", name) and "_exps" not in name
         for name in tensor_names
     )
-    if (arch in MOE_ARCHES or has_experts) and has_dense_mlp:
+    if (is_moe_arch or has_experts) and has_dense_mlp:
         return "hybrid"
-    if arch in MOE_ARCHES or has_experts:
+    if is_moe_arch or has_experts:
         return "moe"
     return "dense"
 
@@ -539,113 +397,15 @@ def validate_moe_layout(reader: GGUFReader, arch: str, architecture_kind: str) -
 
 def validate_architecture_variant(reader: GGUFReader, arch: str) -> str | None:
     """Return an actionable error when a recognized architecture variant is unverified."""
-    if (arch == "qwen3" or arch in QWEN35_ARCHES) and any(
-        any(pattern in tensor.name for pattern in _EXPERT_PATTERNS)
-        for tensor in reader.tensors
-    ):
-        return (
-            f"The {arch} adapter supports dense layouts only; MoE expert tensors "
-            "are not supported."
-        )
-    if arch in PHI_ARCHES:
-        factors = _find_phi3_rope_factor_tensors(reader)
-        if bool(factors.get("long")) != bool(factors.get("short")):
-            return "Phi LongRoPE requires both rope_factors_long and rope_factors_short tensors."
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        return adapter.validate_variant(reader, arch)
     return None
-
-
-def _build_glm_dsa_config(reader: GGUFReader, config: dict[str, Any]) -> dict[str, Any]:
-    """Add GLM-5.2 (glm-dsa) specific fields: MLA + DSA indexer + MoE + MTP + IndexShare.
-
-    Values default to the published zai-org/GLM-5.2 config when a metadata key is
-    absent (the canonical GGUF producer does not exist yet, so keys may be partial).
-    """
-    arch = "glm-dsa"
-
-    hidden = (get_metadata_int(reader, f"{arch}.embedding_length")
-              or get_metadata_int(reader, "llama.embedding_length") or config["hidden_size"])
-    n_heads = (get_metadata_int(reader, f"{arch}.attention.head_count")
-               or get_metadata_int(reader, "llama.attention.head_count") or config["num_attention_heads"])
-    config["hidden_size"] = hidden
-    config["num_attention_heads"] = n_heads
-
-    # --- Block-count arithmetic: GGUF block_count includes the MTP/NextN block(s) ---
-    total_blocks = (get_metadata_int(reader, f"{arch}.block_count")
-                    or get_metadata_int(reader, "llama.block_count") or config["num_hidden_layers"])
-    num_nextn = (get_metadata_int(reader, f"{arch}.nextn_predict_layers")
-                 or get_metadata_int(reader, f"{arch}.num_nextn_predict_layers") or 1)
-    num_hidden = total_blocks - num_nextn
-    if num_hidden < 1:  # be defensive if GGUF reports the transformer count directly
-        num_hidden = total_blocks
-        num_nextn = 0
-    config["num_hidden_layers"] = num_hidden
-    config["num_nextn_predict_layers"] = num_nextn
-
-    # --- MLA (Multi-head Latent Attention, DeepSeek-V2/V3 family) ---
-    qk_nope = get_metadata_int(reader, f"{arch}.attention.qk_nope_head_dim") or 192
-    qk_rope = get_metadata_int(reader, f"{arch}.attention.qk_rope_head_dim") or 64
-    v_head = (get_metadata_int(reader, f"{arch}.attention.value_length")
-              or get_metadata_int(reader, f"{arch}.attention.v_head_dim") or qk_nope)
-    config["q_lora_rank"] = get_metadata_int(reader, f"{arch}.attention.q_lora_rank") or 2048
-    config["kv_lora_rank"] = get_metadata_int(reader, f"{arch}.attention.kv_lora_rank") or 512
-    config["qk_nope_head_dim"] = qk_nope
-    config["qk_rope_head_dim"] = qk_rope
-    config["qk_head_dim"] = qk_nope + qk_rope
-    config["v_head_dim"] = v_head
-    config["head_dim"] = qk_nope  # GLM-5.2 sets head_dim = qk_nope_head_dim
-    config["rope_interleave"] = True
-    config["partial_rotary_factor"] = qk_rope / (qk_nope + qk_rope)
-
-    # --- MoE: 3 dense + 75 sparse layers, 256 routed + 1 shared expert ---
-    n_experts = get_metadata_int(reader, f"{arch}.expert_count") or 256
-    n_shared = get_metadata_int(reader, f"{arch}.expert_shared_count") or 1
-    n_per_tok = get_metadata_int(reader, f"{arch}.expert_used_count") or 8
-    moe_ffn = (get_metadata_int(reader, f"{arch}.expert_feed_forward_length")
-               or get_metadata_int(reader, f"{arch}.moe_intermediate_size") or 2048)
-    dense_ffn = (get_metadata_int(reader, f"{arch}.feed_forward_length") or (hidden * 4))
-    config["num_experts"] = n_experts
-    config["num_experts_per_tok"] = n_per_tok
-    config["n_shared_experts"] = n_shared
-    config["moe_intermediate_size"] = moe_ffn
-    config["intermediate_size"] = dense_ffn
-    config["first_k_dense_replace"] = get_metadata_int(reader, f"{arch}.first_k_dense_replace") or 3
-    config["topk_method"] = "noaux_tc"
-    config["scoring_func"] = "sigmoid"
-    config["norm_topk_prob"] = True
-    config["routed_scaling_factor"] = get_metadata_float(reader, f"{arch}.routed_scaling_factor") or 2.5
-    config["n_group"] = get_metadata_int(reader, f"{arch}.n_group") or 1
-    config["topk_group"] = get_metadata_int(reader, f"{arch}.topk_group") or 1
-    config["moe_layer_freq"] = 1
-    config["decoder_sparse_step"] = 1
-    config["mlp_only_layers"] = []
-
-    # --- DSA lightning indexer + IndexShare (1-in-4 F/S pattern) ---
-    config["index_head_dim"] = (get_metadata_int(reader, f"{arch}.attention.index_head_dim") or 128)
-    config["index_n_heads"] = (get_metadata_int(reader, f"{arch}.attention.index_head_count")
-                               or get_metadata_int(reader, f"{arch}.attention.index_n_heads") or 32)
-    config["index_topk"] = (get_metadata_int(reader, f"{arch}.attention.index_top_k")
-                            or get_metadata_int(reader, f"{arch}.attention.index_topk") or 2048)
-    indexer_types = get_metadata_array_str(reader, f"{arch}.attention.indexer_types")
-    if indexer_types:
-        config["indexer_types"] = indexer_types
-    mlp_layer_types = get_metadata_array_str(reader, f"{arch}.mlp_layer_types")
-    if mlp_layer_types:
-        config["mlp_layer_types"] = mlp_layer_types
-    config["index_share_for_mtp_iteration"] = bool(
-        get_metadata_int(reader, f"{arch}.index_share_for_mtp_iteration") or 0)
-
-    config["tie_word_embeddings"] = False
-    config["attention_bias"] = False
-    config["model_type"] = "glm_moe_dsa"
-    config["architectures"] = ["GlmMoeDsaForCausalLM"]
-    return config
 
 
 # Architectures whose runtime rope layer understands an HF ``rope_scaling``
 # block. Anything else has no place to put a llama3 frequency table.
-ROPE_SCALING_ARCHES = {
-    "llama", "mistral", "mixtral", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "stablelm",
-}
+ROPE_SCALING_ARCHES = DEFAULT_REGISTRY.rope_scaling_arches
 # Plausible ``original_max_position_embeddings`` values for llama3 scaling.
 _ROPE_ORIGINAL_CONTEXT_CANDIDATES = tuple(
     1024 * 2**power for power in range(9)  # 1024 .. 262144
@@ -700,7 +460,7 @@ def _rope_scaling_from_table(
         raise ValueError("rope_freqs.weight contains non-positive or non-finite values")
     if np.allclose(values, 1.0, rtol=0, atol=1e-5):
         return None  # plain RoPE; nothing to describe
-    if arch not in ROPE_SCALING_ARCHES:
+    if arch not in DEFAULT_REGISTRY.rope_scaling_arches:
         raise ValueError(
             f"rope_freqs.weight is unsupported for {arch}: no rope_scaling block "
             "can carry it, so converting would rotate positions differently"
@@ -759,44 +519,13 @@ def build_config(
     defaults (which silently produce an unloadable model). Callers that only
     inspect metadata keep the lenient behaviour.
     """
-    # llama.cpp stores Mixtral's KVs under ``llama`` (there is no ``mixtral``
-    # namespace), so every metadata read below must keep using ``llama``. The
-    # layout is remembered separately and re-applied to the emitted config, which
-    # is the only place the distinction reaches the artifact.
-    moe_layout = "mixtral" if arch == "mixtral" else None
-    if moe_layout:
-        arch = "llama"
-
-    if arch == "phi4":
-        original_reader = reader
-
-        class Phi4Metadata:
-            tensors = original_reader.tensors
-
-            def get_field(self, key):
-                field = original_reader.get_field(key)
-                if field is None and key.startswith("phi4."):
-                    field = original_reader.get_field("phi3." + key[len("phi4."):])
-                return field
-
-        reader = cast(Any, Phi4Metadata())
-    if arch in QWEN_VL_TEXT_ARCHES:
-        return Qwen3VLTextEncoderConverter.build_config(reader, arch, dtype)
-    if arch in QWEN35_ARCHES and arch != "qwen35":
-        original_reader = reader
-
-        class Qwen35Metadata:
-            tensors = original_reader.tensors
-
-            def get_field(self, key):
-                field = original_reader.get_field(key)
-                if field is None and key.startswith(f"{arch}."):
-                    field = original_reader.get_field(
-                        "qwen35." + key[len(arch) + 1:]
-                    )
-                return field
-
-        reader = cast(Any, Qwen35Metadata())
+    requested_arch = arch
+    adapter = DEFAULT_REGISTRY.get(requested_arch)
+    if adapter is not None:
+        full_config = adapter.build_full_config(reader, requested_arch, dtype, strict=strict)
+        if full_config is not None:
+            return full_config
+        reader, arch = adapter.prepare_config_reader(reader, requested_arch)
 
     missing_keys: list[str] = []
 
@@ -917,7 +646,11 @@ def build_config(
     bos_id = 1 if bos_id is None else bos_id
     eos_id = 2 if eos_id is None else eos_id
 
-    hf_model_type = ARCH_MAP.get(arch, arch)
+    hf_model_type = (
+        adapter.hf_model_type(requested_arch)
+        if adapter is not None
+        else ARCH_MAP.get(arch, arch)
+    )
 
     # --- Build config ---
     # Detect tied embeddings (many Qwen, Gemma, etc. models have this)
@@ -971,670 +704,48 @@ def build_config(
         config["rope_scaling"] = table_rope_scaling
 
     # --- Architecture-specific overrides ---
-    if arch in (
-        "qwen2moe",
-        "deepseek2",
-        "deepseek3",
-        "qwen3moe",
-        "glm4moe",
-        "dbrx",
-        "grok-1",
-    ):
-        num_experts = get_metadata_int(reader, f"{arch}.expert_count") or 8
-        num_experts_per_tok = get_metadata_int(
-            reader, f"{arch}.expert_used_count"
-        ) or 2
-        config["num_experts"] = num_experts
-        config["num_experts_per_tok"] = num_experts_per_tok
-        config["model_type"] = {
-            "qwen2moe": "qwen2_moe",
-            "qwen3moe": "qwen3_moe",
-            "deepseek2": "deepseek_v2",
-            "deepseek3": "deepseek_v3",
-            "glm4moe": "glm4_moe",
-        }.get(arch, hf_model_type)
+    if adapter is not None:
+        return adapter.override_config(
+            reader,
+            requested_arch,
+            config,
+            ffn_size=ffn_size,
+            shared_ffn_size=shared_ffn_size,
+            strict=strict,
+        )
 
-        # MoE-specific config fields
+    # Inspection-only MoE architectures without a registered conversion adapter
+    if arch in ("dbrx", "grok-1"):
+        config["num_experts"] = get_metadata_int(reader, f"{arch}.expert_count") or 8
+        config["num_experts_per_tok"] = (
+            get_metadata_int(reader, f"{arch}.expert_used_count") or 2
+        )
         config["moe_intermediate_size"] = ffn_size
-        config["norm_topk_prob"] = arch in ("qwen3moe",)
+        config["norm_topk_prob"] = False
         config["decoder_sparse_step"] = 1
         config["mlp_only_layers"] = []
-
-        # Head dim (Qwen3, DeepSeek-V3 style)
-        head_dim = get_metadata_int(
-            reader, f"{arch}.attention.key_length"
-        ) or get_metadata_int(reader, f"{arch}.attention.value_length") or (hidden_size // num_heads)
-        if arch in ("qwen3moe", "deepseek3"):
-            config["head_dim"] = head_dim
-
-        # Shared expert config (Qwen3MoE, DeepSeek-V3)
-        if arch in ("qwen2moe", "qwen3moe", "deepseek3"):
-            config["shared_expert_intermediate_size"] = shared_ffn_size
-            config["output_router_logits"] = False
-            config["router_aux_loss_coef"] = 0.001
-
-        if arch == "qwen2moe":
-            for suffix, config_key, metadata_key, stacked in (
-                ("exps", "moe_intermediate_size", "expert_feed_forward_length", True),
-                ("shexp", "shared_expert_intermediate_size", "expert_shared_feed_forward_length", False),
-            ):
-                dimensions = set()
-                for tensor in reader.tensors:
-                    match = re.fullmatch(rf"blk\.\d+\.ffn_(gate|up|down)_{suffix}\.weight", tensor.name)
-                    if match is None:
-                        continue
-                    shape = tuple(int(dim) for dim in tensor.shape)
-                    if len(shape) != (3 if stacked else 2):
-                        raise ValueError(f"Invalid Qwen2MoE tensor shape: {tensor.name}: {shape}")
-                    dimensions.add(shape[0] if match.group(1) == "down" else shape[1])
-                if len(dimensions) > 1:
-                    raise ValueError(f"Inconsistent Qwen2MoE {config_key}: {sorted(dimensions)}")
-                if dimensions:
-                    inferred = dimensions.pop()
-                    declared = get_metadata_int(reader, f"{arch}.{metadata_key}")
-                    if declared is not None and declared != inferred:
-                        raise ValueError(f"Qwen2MoE {metadata_key} disagrees with tensor shapes")
-                    config[config_key] = inferred
-
-    if moe_layout == "mixtral":
-        # mlx-lm's MixtralArgs names the expert count ``num_local_experts`` and
-        # takes the per-expert width from ``intermediate_size``. Mixtral has no
-        # dense MLP and no shared expert, so ``llama.feed_forward_length`` already
-        # *is* that width (14336 for 8x7B) and must not be replaced by a derived
-        # value -- doing so would silently mis-size every SwitchGLU.
-        experts = _expert_metadata(reader, "mixtral", "expert_count")
-        if not experts:
-            raise ValueError(
-                "Mixtral conversion requires llama.expert_count metadata; without "
-                "it the expert groups cannot be validated or stacked"
-            )
-        config.update({
-            "model_type": "mixtral",
-            "architectures": ["MixtralForCausalLM"],
-            "num_local_experts": experts,
-            "num_experts_per_tok": (
-                _expert_metadata(reader, "mixtral", "expert_used_count") or 2
-            ),
-            # The internal layout name, so the report says which MLX module set
-            # the tensors were written for rather than repeating the GGUF's KV
-            # namespace.
-            "_gguf_architecture": "mixtral",
-        })
-        expert_width = _expert_metadata(reader, "mixtral", "expert_feed_forward_length")
-        if expert_width is not None:
-            config["intermediate_size"] = expert_width
-
-    if arch == "deepseek2":
-        def required_int(key: str) -> int:
-            value = get_metadata_int(reader, f"{arch}.{key}")
-            if value is None or value <= 0:
-                raise ValueError(f"DeepSeek-V2 requires positive {key} metadata")
-            return value
-
-        rotary_dim = required_int("rope.dimension_count")
-        key_dim = required_int("attention.key_length")
-        if rotary_dim >= key_dim:
-            raise ValueError("DeepSeek-V2 rotary dimension must be smaller than key length")
-        dense_layers = get_metadata_int(reader, f"{arch}.leading_dense_block_count")
-        dense_layers = 0 if dense_layers is None else dense_layers
-        if not 0 <= dense_layers <= num_layers:
-            raise ValueError("DeepSeek-V2 leading dense block count is out of range")
-        shared_experts = get_metadata_int(reader, f"{arch}.expert_shared_count")
-        if shared_experts is not None and shared_experts < 0:
-            raise ValueError("DeepSeek-V2 shared expert count must be nonnegative")
-        query_rank = get_metadata_int(reader, f"{arch}.attention.q_lora_rank")
-        if query_rank is not None and query_rank <= 0:
-            raise ValueError("DeepSeek-V2 query LoRA rank must be positive when present")
-        routed_scale = get_metadata_float(reader, f"{arch}.expert_weights_scale")
-        routed_scale = 1.0 if routed_scale is None else routed_scale
-        if not np.isfinite(routed_scale) or routed_scale <= 0:
-            raise ValueError("DeepSeek-V2 expert weights scale must be finite and positive")
-        config.update({
-            "intermediate_size": required_int("feed_forward_length"),
-            "moe_intermediate_size": required_int("expert_feed_forward_length"),
-            "n_routed_experts": required_int("expert_count"),
-            "n_shared_experts": shared_experts or None,
-            "first_k_dense_replace": dense_layers,
-            "q_lora_rank": query_rank,
-            "kv_lora_rank": required_int("attention.kv_lora_rank"),
-            "qk_rope_head_dim": rotary_dim,
-            "qk_nope_head_dim": key_dim - rotary_dim,
-            "v_head_dim": required_int("attention.value_length"),
-            "routed_scaling_factor": routed_scale,
-            "topk_method": "greedy",
-        })
-        scaling_type = get_metadata_str(reader, f"{arch}.rope.scaling.type")
-        if scaling_type not in (None, "none", "yarn"):
-            raise ValueError(f"Unsupported DeepSeek-V2 rope scaling type: {scaling_type!r}")
-        # MLX-LM's DeepSeek-V2 attention requires a scaling dictionary even at factor 1.
-        config["rope_scaling"] = {"type": "yarn", "factor": 1.0}
-        if scaling_type == "yarn":
-            factor = get_metadata_float(reader, f"{arch}.rope.scaling.factor")
-            log_multiplier = get_metadata_float(
-                reader, f"{arch}.rope.scaling.yarn_log_multiplier"
-            )
-            log_multiplier = 0.1 if log_multiplier is None else log_multiplier
-            if factor is None or not np.isfinite(factor) or factor <= 0:
-                raise ValueError("DeepSeek-V2 YaRN factor must be finite and positive")
-            if not np.isfinite(log_multiplier) or log_multiplier < 0:
-                raise ValueError("DeepSeek-V2 YaRN log multiplier must be finite and nonnegative")
-            # GGUF stores 0.1 * the HF YaRN mscale coefficient.
-            config["rope_scaling"].update({
-                "factor": factor,
-                "original_max_position_embeddings": required_int(
-                    "rope.scaling.original_context_length"
-                ),
-                "mscale": log_multiplier / 0.1,
-                "mscale_all_dim": log_multiplier / 0.1,
-            })
-
-    if arch in {"gemma", "gemma2", "gemma3"}:
-        config["head_dim"] = (
-            get_metadata_int(reader, f"{arch}.attention.key_length")
-            or hidden_size // num_heads
-        )
-        config["hidden_activation"] = "gelu_pytorch_tanh"
-        config["attention_bias"] = False
-        config["tie_word_embeddings"] = True
-
-    if arch == "gemma2":
-        for metadata_key, config_key in (
-            ("attn_logit_softcapping", "attn_logit_softcapping"),
-            ("final_logit_softcapping", "final_logit_softcapping"),
-            ("attention.sliding_window", "sliding_window"),
-        ):
-            value = (
-                get_metadata_int(reader, f"{arch}.{metadata_key}")
-                if metadata_key == "attention.sliding_window"
-                else get_metadata_float(reader, f"{arch}.{metadata_key}")
-            )
-            if value is not None:
-                config[config_key] = value
-        config["query_pre_attn_scalar"] = get_metadata_int(
-            reader, f"{arch}.attention.query_pre_attn_scalar"
-        ) or config["head_dim"]
-
-    if arch == "gemma3":
-        for metadata_key, config_key in (
-            ("attention.sliding_window", "sliding_window"),
-            ("attention.sliding_window_pattern", "sliding_window_pattern"),
-        ):
-            value = get_metadata_int(reader, f"{arch}.{metadata_key}")
-            if value is not None:
-                config[config_key] = value
-        final_softcap = get_metadata_float(reader, f"{arch}.final_logit_softcapping")
-        if final_softcap is not None:
-            config["final_logit_softcapping"] = final_softcap
-        config["query_pre_attn_scalar"] = get_metadata_int(
-            reader, f"{arch}.attention.query_pre_attn_scalar"
-        ) or config["head_dim"]
-        rope_theta = get_metadata_float(reader, f"{arch}.rope.freq_base")
-        if rope_theta is not None:
-            config["rope_theta"] = rope_theta
-
-    if arch == "gemma4":
-        gemma4_sliding_dim = get_metadata_int(
-            reader, f"{arch}.attention.key_length_swa"
-        )
-        gemma4_global_dim = get_metadata_int(
-            reader, f"{arch}.attention.key_length"
-        )
-        layer_pattern = get_metadata_array_int(
-            reader, f"{arch}.attention.sliding_window_pattern"
-        )
-        sliding_window_pattern = (
-            next((index + 1 for index, is_sliding in enumerate(layer_pattern)
-                  if not is_sliding), len(layer_pattern))
-            if layer_pattern else get_metadata_int(
-                reader, f"{arch}.attention.sliding_window_pattern"
-            ) or 5
-        )
-        config.update({
-            "model_type": "gemma4_text",
-            "architectures": ["Gemma4TextModel"],
-            "head_dim": gemma4_sliding_dim or hidden_size // num_heads,
-            "global_head_dim": gemma4_global_dim or hidden_size // num_heads,
-            "hidden_size_per_layer_input": get_metadata_int(
-                reader, f"{arch}.embedding_length_per_layer_input"
-            ) or 0,
-            "vocab_size_per_layer_input": vocab_size,
-            "num_kv_shared_layers": get_metadata_int(
-                reader, f"{arch}.attention.shared_kv_layers"
-            ) or 0,
-            "sliding_window": get_metadata_int(
-                reader, f"{arch}.attention.sliding_window"
-            ) or 512,
-            "sliding_window_pattern": sliding_window_pattern,
-            "use_double_wide_mlp": True,
-            "tie_word_embeddings": True,
-        })
-        global_rope_theta = get_metadata_float(reader, f"{arch}.rope.freq_base")
-        sliding_rope_theta = get_metadata_float(reader, f"{arch}.rope.freq_base_swa")
-        config["rope_parameters"] = {
-            "full_attention": {
-                "rope_type": "proportional",
-                "rope_theta": global_rope_theta or 1_000_000.0,
-                "partial_rotary_factor": 0.25,
-            },
-            "sliding_attention": {
-                "rope_type": "default",
-                "rope_theta": sliding_rope_theta or 10_000.0,
-                "partial_rotary_factor": 1.0,
-            },
-        }
-        if layer_pattern:
-            if len(layer_pattern) != num_layers:
-                raise ValueError(
-                    "Gemma4 sliding-window pattern length does not match block_count"
-                )
-            config["layer_types"] = [
-                "sliding_attention" if is_sliding else "full_attention"
-                for is_sliding in layer_pattern
-            ]
-        elif any(t.name.startswith("blk.") and ".attn_qkv." in t.name for t in reader.tensors):
-            raise ValueError("Gemma4 linear-attention layer layout is unsupported")
-        for suffix, config_key in (
-            ("attention.head_count_kv", "num_key_value_heads"),
-        ):
-            head_count_value = get_metadata_int(reader, f"{arch}.{suffix}")
-            if head_count_value is not None:
-                config[config_key] = head_count_value
-        final_softcap = get_metadata_float(reader, f"{arch}.final_logit_softcapping")
-        if final_softcap is not None:
-            config["final_logit_softcapping"] = final_softcap
-        moe_expert_count = get_metadata_int(reader, f"{arch}.expert_count")
-        if moe_expert_count:
-            config.update({
-                "enable_moe_block": True,
-                "num_experts": moe_expert_count,
-                "top_k_experts": get_metadata_int(reader, f"{arch}.expert_used_count") or 1,
-                "moe_intermediate_size": (
-                    get_metadata_int(reader, f"{arch}.expert_feed_forward_length")
-                    or config["intermediate_size"]
-                ),
-            })
-
-    if arch == "qwen3":
-        config["head_dim"] = (
-            get_metadata_int(reader, f"{arch}.attention.key_length")
-            or hidden_size // num_heads
-        )
-        config["attention_bias"] = False
-        # Tie/untie follows the tensor list (Qwen3-0.6B ships no output.weight),
-        # so do not force a value here.
-
-    if arch in QWEN35_ARCHES:
-        config["model_type"] = "qwen3_5"
-        config["architectures"] = ["Qwen3_5ForCausalLM"]
-        config["attention_bias"] = False
-        # Tie/untie follows the tensor list: Qwen3.5-0.8B ships no `output.weight`
-        # and `tie_word_embeddings: true` upstream. Forcing False here made mlx-lm
-        # create an lm_head the artifact does not have, so loading failed with
-        # "Missing 1 parameters: language_model.lm_head.weight".
-        config["head_dim"] = (
-            get_metadata_int(reader, f"{arch}.attention.key_length")
-            or hidden_size // num_heads
-        )
-        for suffix, config_key in (
-            ("ssm.group_count", "linear_num_key_heads"),
-            ("ssm.time_step_rank", "linear_num_value_heads"),
-            ("ssm.state_size", "linear_key_head_dim"),
-            ("ssm.conv_kernel", "linear_conv_kernel_dim"),
-            ("full_attention_interval", "full_attention_interval"),
-        ):
-            value = get_metadata_int(reader, f"{arch}.{suffix}")
-            if value is not None:
-                config[config_key] = value
-        inner_size = get_metadata_int(reader, f"{arch}.ssm.inner_size")
-        value_heads = config.get("linear_num_value_heads")
-        if inner_size is not None and value_heads:
-            if inner_size % value_heads:
-                raise ValueError("Qwen3.5 SSM inner size is not divisible by value-head count")
-            config["linear_value_head_dim"] = inner_size // value_heads
-        mrope = get_metadata_array_int(reader, f"{arch}.rope.dimension_sections")
-        if len(mrope) == 4 and mrope[-1] == 0:
-            mrope.pop()
-        if mrope:
-            if len(mrope) != 3 or any(section <= 0 for section in mrope):
-                raise ValueError("Qwen3.5 requires three positive RoPE dimension sections")
-            config["rope_parameters"] = {
-                "type": "default",
-                "mrope_section": mrope,
-                "rope_theta": rope_theta,
-                "partial_rotary_factor": 0.25,
-            }
-        config["linear_num_key_heads"] = config.get("linear_num_key_heads", 16)
-        config["linear_num_value_heads"] = config.get("linear_num_value_heads", 64)
-        config["linear_key_head_dim"] = config.get("linear_key_head_dim", 128)
-        config["linear_value_head_dim"] = config.get("linear_value_head_dim", 128)
-        config["linear_conv_kernel_dim"] = config.get("linear_conv_kernel_dim", 4)
-        config["full_attention_interval"] = config.get("full_attention_interval", 4)
-
-    if arch in PHI_ARCHES:
-        head_dim = hidden_size // num_heads
-        rope_dim = get_metadata_int(reader, f"{arch}.rope.dimension_count") or head_dim
-        original_context = get_metadata_int(
-            reader, f"{arch}.rope.scaling.original_context_length"
-        ) or min(ctx_length, 4096)
-        config["partial_rotary_factor"] = rope_dim / head_dim
-        config["original_max_position_embeddings"] = original_context
-        config["attention_bias"] = False
-        config["tie_word_embeddings"] = False
-
-        rope_scaling_type = get_metadata_str(reader, f"{arch}.rope.scaling.type")
-        rope_scaling_factor = get_metadata_float(reader, f"{arch}.rope.scaling.factor")
-        if rope_scaling_type == "linear" and rope_scaling_factor is not None:
-            config["rope_scaling"] = {
-                "type": "linear",
-                "factor": rope_scaling_factor,
-            }
-        rope_factors = _find_phi3_rope_factor_tensors(reader)
-        if rope_factors:
-            if set(rope_factors) != {"long", "short"}:
-                raise ValueError(
-                    "Phi LongRoPE requires both rope_factors_long and rope_factors_short tensors"
-                )
-            long_factor = rope_factors["long"]
-            short_factor = rope_factors["short"]
-            expected_factor_count = rope_dim // 2
-            if (
-                rope_dim % 2
-                or len(long_factor) != expected_factor_count
-                or len(short_factor) != expected_factor_count
-            ):
-                raise ValueError(
-                    "Phi LongRoPE factor lengths must equal half the rotary dimension "
-                    f"({expected_factor_count})"
-                )
-            if rope_scaling_type not in (None, "longrope", "su"):
-                raise ValueError(
-                    f"Phi rope scaling type {rope_scaling_type!r} conflicts with LongRoPE tensors"
-                )
-            config["rope_scaling"] = {
-                "type": "longrope",
-                "long_factor": long_factor,
-                "short_factor": short_factor,
-            }
-        elif rope_scaling_type in ("longrope", "su"):
-            raise ValueError(
-                "Phi LongRoPE config is missing rope_factors_long and rope_factors_short tensors"
-            )
-
-    # --- StableLM ---
-    if arch == "stablelm":
-        # StableLM uses LayerNorm (not RMSNorm); the HF config key is norm_eps.
-        # The GGUF metadata key is stablelm.attention.layer_norm_epsilon (no "rms_").
-        # The generic build above may have silently fallen back to a default — re-read
-        # explicitly and replace the rms key with the correct one.
-        stablelm_norm_eps = get_metadata_float(
-            reader, "stablelm.attention.layer_norm_epsilon"
-        ) or norm_eps
-        config.pop("rms_norm_eps", None)
-        config["norm_eps"] = stablelm_norm_eps
-
-        # partial_rotary_factor = rope_dim / (hidden_size // num_heads)
-        stablelm_rope_dim = get_metadata_int(reader, "stablelm.rope.dimension_count")
-        if stablelm_rope_dim is not None and num_heads > 0:
-            head_dim = hidden_size // num_heads
-            config["partial_rotary_factor"] = stablelm_rope_dim / head_dim
-
-        # qk_layernorm: present when per-head Q/K norm tensors exist in the file.
-        tensor_names = {t.name for t in reader.tensors}
-        config["qk_layernorm"] = any(
-            "attn_q_norm" in name or "attn_k_norm" in name for name in tensor_names
-        )
-
-        # use_parallel_residual: False when blk.N.ffn_norm tensors are present.
-        config["use_parallel_residual"] = not any(
-            "ffn_norm" in name for name in tensor_names
-        )
-
-        # Fix CamelCase: StableLmForCausalLM (capital L, not Stablelm…)
-        config["architectures"] = ["StableLmForCausalLM"]
-
-        config["tie_word_embeddings"] = False
-        config["attention_bias"] = any(
-            "attn_q.bias" in name or "attn_k.bias" in name or "attn_v.bias" in name
-            for name in tensor_names
-        )
-
-    # --- GLM-5.2 (glm-dsa): MLA + DSA + MoE + MTP + IndexShare ---
-    if arch == "glm-dsa":
-        _build_glm_dsa_config(reader, config)
 
     return config
 
 
 # ---------------------------------------------------------------------------
-# Tensor name mapping: GGUF → MLX/HuggingFace
+# Tensor name mapping: GGUF → MLX/HuggingFace (delegated to adapters)
 # ---------------------------------------------------------------------------
-
-
-def _map_llama_tensor_name(gguf_name: str) -> str:
-    """Map a Llama-architecture GGUF tensor name to HuggingFace format."""
-    # Embedding
-    if gguf_name == "token_embd.weight":
-        return "model.embed_tokens.weight"
-
-    # Output
-    if gguf_name == "output.weight":
-        return "lm_head.weight"
-    if gguf_name == "output_norm.weight":
-        return "model.norm.weight"
-
-    # Blocks: blk.N.xxx → model.layers.N.xxx
-    if gguf_name.startswith("blk."):
-        parts = gguf_name.split(".", 2)
-        if len(parts) < 3:
-            return gguf_name
-        layer_idx = parts[1]
-        rest = parts[2]
-
-        # Attention weights
-        if rest == "attn_q.weight":
-            return f"model.layers.{layer_idx}.self_attn.q_proj.weight"
-        if rest == "attn_k.weight":
-            return f"model.layers.{layer_idx}.self_attn.k_proj.weight"
-        if rest == "attn_v.weight":
-            return f"model.layers.{layer_idx}.self_attn.v_proj.weight"
-        if rest == "attn_output.weight":
-            return f"model.layers.{layer_idx}.self_attn.o_proj.weight"
-
-        # Attention biases (some architectures have these)
-        if rest == "attn_q.bias":
-            return f"model.layers.{layer_idx}.self_attn.q_proj.bias"
-        if rest == "attn_k.bias":
-            return f"model.layers.{layer_idx}.self_attn.k_proj.bias"
-        if rest == "attn_v.bias":
-            return f"model.layers.{layer_idx}.self_attn.v_proj.bias"
-        if rest == "attn_output.bias":
-            return f"model.layers.{layer_idx}.self_attn.o_proj.bias"
-
-        # FFN
-        if rest == "ffn_gate.weight":
-            return f"model.layers.{layer_idx}.mlp.gate_proj.weight"
-        if rest == "ffn_up.weight":
-            return f"model.layers.{layer_idx}.mlp.up_proj.weight"
-        if rest == "ffn_down.weight":
-            return f"model.layers.{layer_idx}.mlp.down_proj.weight"
-
-        # MoE: expert router gate
-        if rest == "ffn_gate_inp.weight":
-            return f"model.layers.{layer_idx}.mlp.gate.weight"
-
-        # MoE: stacked expert weights (3D: [num_experts, out, in])
-        # mlx-lm expects switch_mlp.*.weight for stacked format
-        if rest == "ffn_gate_exps.weight":
-            return f"model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"
-        if rest == "ffn_down_exps.weight":
-            return f"model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"
-        if rest == "ffn_up_exps.weight":
-            return f"model.layers.{layer_idx}.mlp.switch_mlp.up_proj.weight"
-
-        # QK normalization (Qwen3, Qwen3MoE)
-        if rest == "attn_q_norm.weight":
-            return f"model.layers.{layer_idx}.self_attn.q_norm.weight"
-        if rest == "attn_k_norm.weight":
-            return f"model.layers.{layer_idx}.self_attn.k_norm.weight"
-
-        # Norms
-        if rest == "attn_norm.weight":
-            return f"model.layers.{layer_idx}.input_layernorm.weight"
-        if rest == "ffn_norm.weight":
-            return f"model.layers.{layer_idx}.post_attention_layernorm.weight"
-        if rest == "attn_norm_2.weight":
-            return f"model.layers.{layer_idx}.input_layernorm.weight"
-
-        # Norm biases (rare but possible)
-        if rest == "attn_norm.bias":
-            return f"model.layers.{layer_idx}.input_layernorm.bias"
-        if rest == "ffn_norm.bias":
-            return f"model.layers.{layer_idx}.post_attention_layernorm.bias"
-
-    return gguf_name
-
-
-def _map_mixtral_tensor_name(gguf_name: str) -> str:
-    """Map Mixtral's MoE block onto mlx-lm's ``block_sparse_moe`` module.
-
-    Mixtral's attention and norms *are* Llama's, so everything except the router
-    and the experts falls through to the Llama mapper. The two exceptions carry
-    the whole risk: mlx-lm puts them under ``block_sparse_moe``, while Qwen-MoE
-    and DeepSeek put the equivalent weights under ``mlp``. Emitting the ``mlp``
-    path here would produce a file that converts cleanly and then fails to load
-    with the entire MoE block missing, which is why Mixtral gets an explicit
-    function instead of a flag on the shared mapper.
-
-    The stacked form is handled here. The legacy per-expert form
-    (``ffn_gate.3.weight``, one tensor per expert) cannot be named at all --
-    it has to be assembled -- so it is handled in ``_plan_tensor_emit``.
-    """
-    match = re.fullmatch(
-        r"blk\.(\d+)\.(ffn_gate_inp|ffn_(?:gate|up|down)_exps)\.weight", gguf_name,
-    )
-    if match is not None:
-        layer_idx, source = match.groups()
-        suffix = {
-            "ffn_gate_inp": "gate.weight",
-            "ffn_gate_exps": "switch_mlp.gate_proj.weight",
-            "ffn_up_exps": "switch_mlp.up_proj.weight",
-            "ffn_down_exps": "switch_mlp.down_proj.weight",
-        }[source]
-        return f"model.layers.{layer_idx}.block_sparse_moe.{suffix}"
-    return _map_llama_tensor_name(gguf_name)
-
-
-def _map_gemma_tensor_name(gguf_name: str) -> str:
-    """Map Gemma 2/3 tensors: four norms per block, not two.
-
-    llama.cpp writes ``attn_norm``/``ffn_norm``/``post_attention_norm``/
-    ``post_ffw_norm``. The Llama mapper sends ``ffn_norm`` to
-    ``post_attention_layernorm``, which is the Gemma-1 layout; for Gemma 2/3 it
-    is the *pre*-FFN norm, and the two post norms have no Llama equivalent.
-    """
-    match = re.fullmatch(r"blk\.(\d+)\.(.+)", gguf_name)
-    if match is not None:
-        layer_idx, rest = match.groups()
-        suffix = {
-            "attn_norm.weight": "input_layernorm.weight",
-            "post_attention_norm.weight": "post_attention_layernorm.weight",
-            "ffn_norm.weight": "pre_feedforward_layernorm.weight",
-            "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
-        }.get(rest)
-        if suffix is not None:
-            return f"model.layers.{layer_idx}.{suffix}"
-    return _map_llama_tensor_name(gguf_name)
-
-
-def _find_phi3_rope_factor_tensors(reader: GGUFReader) -> dict[str, list[float]]:
-    """Read and validate the shared LongRoPE factor tensors from a Phi GGUF."""
-    factors: dict[str, list[float]] = {}
-    for tensor in reader.tensors:
-        match = re.fullmatch(
-            r"(?:blk\.\d+\.)?rope_factors_(long|short)(?:\.weight)?",
-            tensor.name,
-        )
-        if match is None:
-            continue
-        which = match.group(1)
-        values = np.asarray(tensor.data, dtype=np.float32).reshape(-1)
-        if values.size == 0 or np.any(~np.isfinite(values)) or np.any(values <= 0):
-            raise ValueError(f"Invalid Phi LongRoPE {which} factor tensor")
-        factor_values = values.tolist()
-        if which in factors and factors[which] != factor_values:
-            raise ValueError(f"Conflicting Phi LongRoPE {which} factor tensors")
-        factors[which] = factor_values
-    return factors
-
-
-def _map_phi3_tensor_name(gguf_name: str) -> str:
-    """Map Phi-3/Phi-4 GGUF tensors to the layout expected by MLX-LM."""
-    if gguf_name == "token_embd.weight":
-        return "model.embed_tokens.weight"
-    if gguf_name == "output.weight":
-        return "lm_head.weight"
-    if gguf_name == "output_norm.weight":
-        return "model.norm.weight"
-
-    match = re.fullmatch(r"blk\.(\d+)\.(.+)", gguf_name)
-    if match is None:
-        return gguf_name
-
-    layer_idx, rest = match.groups()
-    tensor_map = {
-        "attn_qkv.weight": "self_attn.qkv_proj.weight",
-        "attn_output.weight": "self_attn.o_proj.weight",
-        "attn_norm.weight": "input_layernorm.weight",
-        "ffn_norm.weight": "post_attention_layernorm.weight",
-        "ffn_up.weight": "mlp.gate_up_proj.weight",
-        "ffn_down.weight": "mlp.down_proj.weight",
-    }
-    suffix = tensor_map.get(rest)
-    if suffix is None:
-        return gguf_name
-    return f"model.layers.{layer_idx}.{suffix}"
 
 
 def _restore_architecture_tensor(gguf_name: str, arr: np.ndarray, arch: str) -> np.ndarray:
     """Undo architecture-specific transformations applied during HF-to-GGUF export."""
-    if arch in {"gemma", "gemma2", "gemma3"} and (
-        gguf_name == "output_norm.weight"
-        or re.fullmatch(
-            r"blk\.\d+\.(attn_norm|ffn_norm|post_attention_norm|post_ffw_norm)\.weight",
-            gguf_name,
-        )
-    ):
-        return cast(np.ndarray, arr - np.array(1, dtype=arr.dtype))
-    if arch in QWEN35_ARCHES:
-        # llama.cpp exports `A_log` as `-exp(A_log)` and stores the depthwise
-        # convolution squeezed to 2-D. Both must be undone or the runtime sees a
-        # negative decay table where it expects a log and a 2-D kernel where
-        # MLX's Conv1d expects (channels, kernel, in_per_group).
-        #
-        # The norms are *not* offset: llama.cpp skips its `+1` centering for
-        # `linear_attn.norm.weight`, and mlx-lm's qwen3_5 `sanitize` only adds
-        # the offset back when it sees an HF-layout conv1d. Since this converter
-        # emits MLX layout, the GGUF norms are already the values mlx-lm wants.
-        if re.fullmatch(r"blk\.\d+\.ssm_a", gguf_name):
-            if np.any(~np.isfinite(arr)) or np.any(arr >= 0):
-                raise ValueError("Qwen3.5 ssm_a must contain finite negative values")
-            return cast(np.ndarray, np.log(-arr).astype(arr.dtype))
-        if re.fullmatch(r"blk\.\d+\.ssm_conv1d\.weight", gguf_name) and arr.ndim == 2:
-            return cast(np.ndarray, arr.reshape(arr.shape[0], arr.shape[1], 1))
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        return adapter.restore_tensor(gguf_name, arr, arch)
     return arr
 
 
 def _restore_layout(gguf_name: str, arch: str) -> str:
-    """How :func:`_restore_architecture_tensor` reshapes ``gguf_name``.
-
-    ``reshaped`` means the values survive but the tensor's axes change, so the
-    fidelity audit can still compare them position-wise after a reshape instead
-    of giving up on the tensor.
-    """
-    if arch in QWEN35_ARCHES and re.fullmatch(
-        r"blk\.\d+\.ssm_conv1d\.weight", gguf_name
-    ):
-        return "reshaped"
+    """How :func:`_restore_architecture_tensor` reshapes ``gguf_name``."""
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        return adapter.restore_layout(gguf_name, arch)
     return "identity"
 
 
@@ -1644,206 +755,15 @@ def _layout_label(gguf_name: str, arch: str, *, identical: bool, rotated: bool) 
         return "transformed"
     if identical:
         return "identity"
-    # A tensor that changed is only comparable when the change was a pure
-    # reshape; everything else (rotary unpermute, fusion, splits) is reported as
-    # transformed so the audit never claims more coverage than it has.
     return "reshaped" if _restore_layout(gguf_name, arch) == "reshaped" else "transformed"
 
 
-# MLA-family tensor fragments shared by DeepSeek-V2/V3 and GLM-DSA.
-# Maps the GGUF block-relative fragment -> HF self_attn.* suffix.
-# NOTE: split attn_k_b / attn_v_b are NOT here — they require concatenation and
-# are handled in the convert loop (_plan_tensor_emit / _reconstruct_kv_b).
-_MLA_ATTN_MAP = {
-    "attn_q_a": "q_a_proj",
-    "attn_q_a_norm": "q_a_layernorm",
-    "attn_q_b": "q_b_proj",
-    "attn_kv_a_mqa": "kv_a_proj_with_mqa",
-    "attn_kv_a_norm": "kv_a_layernorm",
-    "attn_kv_b": "kv_b_proj",  # combined MLA kv_b (GLM-DSA primary form)
-    "attn_out": "o_proj",
-}
-# Indexer submodule: GGUF blk.N.indexer.<frag> -> self_attn.indexer.<dst>
-_INDEXER_FRAG_MAP = {
-    "attn_q_b": "wq_b",
-    "attn_k": "wk",
-    "proj": "weights_proj",
-}
-# Archetypes that use the MLA tensor family.
-_MLA_ARCHES = ("glm-dsa", "deepseek2", "deepseek3", "glm4moe")
-
-
-def _map_mla_tensor_name(gguf_name: str) -> str | None:
-    """Map MLA-family tensor names (DeepSeek-V2/V3, GLM-DSA) to HF format.
-
-    Returns None for anything it does not specifically own, so the caller can
-    fall back to the llama mapper for shared concepts (norms, dense FFN,
-    ffn_gate_inp router, embeddings, output).
-    """
-    # Root tensors (own them so MLA arches don't depend on llama for these)
-    if gguf_name == "token_embd.weight":
-        return "model.embed_tokens.weight"
-    if gguf_name == "output.weight":
-        return "lm_head.weight"
-    if gguf_name == "output_norm.weight":
-        return "model.norm.weight"
-
-    if not gguf_name.startswith("blk."):
-        return None
-    parts = gguf_name.split(".", 2)
-    if len(parts) < 3:
-        return None
-    layer_idx, rest = parts[1], parts[2]
-
-    # MLA attention projections (combined kv_b form)
-    for src, dst in _MLA_ATTN_MAP.items():
-        if rest == f"{src}.weight":
-            return f"model.layers.{layer_idx}.self_attn.{dst}.weight"
-
-    # DSA lightning indexer submodule: blk.N.indexer.<frag>.[weight|bias]
-    if rest.startswith("indexer."):
-        sub = rest[len("indexer."):]
-        suffix = None
-        for sfx in (".weight", ".bias"):
-            if sub.endswith(sfx):
-                frag, suffix = sub[: -len(sfx)], sfx[1:]
-                break
-        if suffix is None:
-            return None
-        if frag == "k_norm":
-            return f"model.layers.{layer_idx}.self_attn.indexer.k_norm.{suffix}"
-        if frag in _INDEXER_FRAG_MAP:
-            return (f"model.layers.{layer_idx}.self_attn.indexer."
-                    f"{_INDEXER_FRAG_MAP[frag]}.{suffix}")
-        return None
-
-    # Shared expert: blk.N.ffn_{gate,up,down}_shexp.weight
-    m = re.match(r"ffn_(gate|up|down)_shexp\.weight$", rest)
-    if m:
-        return f"model.layers.{layer_idx}.mlp.shared_experts.{m.group(1)}_proj.weight"
-
-    # noaux_tc gate correction bias: blk.N.exp_probs_b -> mlp.gate.e_score_correction_bias
-    if rest == "exp_probs_b":
-        return f"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias"
-
-    # NextN/MTP shared head norm: blk.N.nextn_shared_head_norm.weight
-    if rest == "nextn_shared_head_norm.weight":
-        return f"model.layers.{layer_idx}.shared_head.norm.weight"
-
-    return None
-
-
 def _map_tensor_name(gguf_name: str, arch: str) -> str:
-    """Map a GGUF tensor name to HuggingFace format based on architecture.
-
-    MLA-family arches (deepseek2/3, glm4moe, glm-dsa) get the MLA mapper first;
-    anything it does not own falls through to the llama mapper. Multi-tensor
-    transforms (kv_b concat, per-expert split) are handled separately in the
-    convert loop by _plan_tensor_emit.
-    """
-    if arch in QWEN_VL_TEXT_ARCHES:
-        return Qwen3VLTextEncoderConverter.map_tensor_name(gguf_name)
-    if arch in _MLA_ARCHES:
-        mapped = _map_mla_tensor_name(gguf_name)
-        if mapped is not None:
-            return mapped
-    if arch in QWEN35_ARCHES and (match := re.fullmatch(
-        r"blk\.(\d+)\.post_attention_norm\.weight", gguf_name
-    )):
-        # llama.cpp names Qwen3.5's post-attention norm `post_attention_norm`,
-        # not `ffn_norm` as on Llama. Real Qwen3.5-0.8B GGUFs contain only this
-        # spelling, so leaving it out failed the whole conversion with
-        # "Unsupported qwen35 tensor".
-        return f"model.layers.{match.group(1)}.post_attention_layernorm.weight"
-    if arch in QWEN35_ARCHES and (match := re.fullmatch(
-        r"blk\.(\d+)\.(attn_qkv|attn_gate|ssm_conv1d|ssm_dt|ssm_a|"
-        r"ssm_beta|ssm_alpha|ssm_norm|ssm_out)(?:\.weight|\.bias)?", gguf_name
-    )):
-        layer, source = match.groups()
-        suffix = {
-            "attn_qkv": "linear_attn.in_proj_qkv.weight",
-            "attn_gate": "linear_attn.in_proj_z.weight",
-            "ssm_conv1d": "linear_attn.conv1d.weight",
-            "ssm_dt": "linear_attn.dt_bias",
-            "ssm_a": "linear_attn.A_log",
-            "ssm_beta": "linear_attn.in_proj_b.weight",
-            "ssm_alpha": "linear_attn.in_proj_a.weight",
-            "ssm_norm": "linear_attn.norm.weight",
-            "ssm_out": "linear_attn.out_proj.weight",
-        }[source]
-        mapped = f"model.layers.{layer}.{suffix}"
-    elif arch == "gemma4" and (match := re.fullmatch(
-        r"blk\.(\d+)\.(attn_post_norm|ffn_post_norm|ffn_pre_norm|"
-        r"ffn_pre_norm_2|ffn_post_norm_1|ffn_post_norm_2|"
-        r"ffn_gate_inp|ffn_gate_inp_s|ffn_gate_exps|ffn_up_exps|"
-        r"ffn_down_exps|layer_output_scale|per_layer_inp_gate|"
-        r"per_layer_proj|per_layer_post_norm)(?:\.weight|\.scale)?", gguf_name
-    )):
-        layer, source = match.groups()
-        suffix = {
-            "attn_post_norm": "post_attention_layernorm.weight",
-            "ffn_pre_norm": "pre_feedforward_layernorm.weight",
-            "ffn_pre_norm_2": "pre_feedforward_layernorm_2.weight",
-            "ffn_post_norm_1": "post_feedforward_layernorm_1.weight",
-            "ffn_post_norm_2": "post_feedforward_layernorm_2.weight",
-            "ffn_post_norm": "post_feedforward_layernorm.weight",
-            "ffn_gate_inp": "router.proj.weight",
-            "ffn_gate_inp_s": "router.scale",
-            "ffn_gate_exps": "experts.switch_glu.gate_proj.weight",
-            "ffn_up_exps": "experts.switch_glu.up_proj.weight",
-            "ffn_down_exps": "experts.switch_glu.down_proj.weight",
-            "layer_output_scale": "layer_scalar",
-            "per_layer_inp_gate": "per_layer_input_gate.weight",
-            "per_layer_proj": "per_layer_projection.weight",
-            "per_layer_post_norm": "post_per_layer_input_norm.weight",
-        }[source]
-        mapped = f"model.layers.{layer}.{suffix}"
-    elif arch == "gemma4" and gguf_name in {
-        "per_layer_token_embd.weight",
-        "per_layer_model_proj.weight",
-        "per_layer_proj_norm.weight",
-    }:
-        mapped = {
-            "per_layer_token_embd.weight": "model.embed_tokens_per_layer.weight",
-            "per_layer_model_proj.weight": "model.per_layer_model_projection.weight",
-            "per_layer_proj_norm.weight": "model.per_layer_projection_norm.weight",
-        }[gguf_name]
-    elif arch in PHI_ARCHES:
-        mapped = _map_phi3_tensor_name(gguf_name)
-    elif arch in {"gemma2", "gemma3"}:
-        mapped = _map_gemma_tensor_name(gguf_name)
-    elif arch == "mixtral":
-        mapped = _map_mixtral_tensor_name(gguf_name)
-    elif arch == "qwen2moe" and (
-        match := re.fullmatch(r"blk\.(\d+)\.ffn_(gate|up|down|gate_inp)_shexp\.weight", gguf_name)
-    ):
-        layer, projection = match.groups()
-        suffix = (
-            "shared_expert_gate.weight" if projection == "gate_inp"
-            else f"shared_expert.{projection}_proj.weight"
-        )
-        mapped = f"model.layers.{layer}.mlp.{suffix}"
-    else:
-        mapped = _map_llama_tensor_name(gguf_name)
-    if arch == "gemma4" and mapped == gguf_name and gguf_name.startswith("blk."):
-        match = re.fullmatch(r"blk\.(\d+)\.(.+)", gguf_name)
-        if match is not None:
-            layer, rest = match.groups()
-            gemma4_layer_names = {
-                "attn_q.weight": "self_attn.q_proj.weight",
-                "attn_k.weight": "self_attn.k_proj.weight",
-                "attn_v.weight": "self_attn.v_proj.weight",
-                "attn_output.weight": "self_attn.o_proj.weight",
-                "attn_q_norm.weight": "self_attn.q_norm.weight",
-                "attn_k_norm.weight": "self_attn.k_norm.weight",
-                "attn_norm.weight": "input_layernorm.weight",
-                "ffn_norm.weight": "pre_feedforward_layernorm.weight",
-                "ffn_gate.weight": "mlp.gate_proj.weight",
-                "ffn_up.weight": "mlp.up_proj.weight",
-                "ffn_down.weight": "mlp.down_proj.weight",
-            }
-            if rest in gemma4_layer_names:
-                mapped = f"model.layers.{layer}.{gemma4_layer_names[rest]}"
+    """Map a GGUF tensor name to HuggingFace format via the registered adapter."""
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        return adapter.map_tensor_name_checked(gguf_name, arch)
+    mapped = _map_llama_tensor_name(gguf_name)
     if arch in STRICT_ADAPTER_ARCHES and mapped == gguf_name:
         raise ValueError(f"Unsupported {arch} tensor: {gguf_name}")
     return mapped
@@ -2218,109 +1138,22 @@ def _build_tokenizer_json(
 # ---------------------------------------------------------------------------
 
 
-class _ExpertStack:
-    """Reassemble a legacy per-expert export into the stacked MoE weights MLX needs.
-
-    Before llama.cpp's MoE refactor, an 8-expert Mixtral block was written as 24
-    separate tensors -- ``blk.0.ffn_gate.3.weight`` and friends. MLX's ``SwitchGLU``
-    takes one ``[n_experts, out, in]`` tensor per projection, so the per-expert
-    form has to be stacked.
-
-    Stacking is only safe in expert order and only once every expert is present:
-    a stack assembled from ``{0, 2, 5, 7}`` still has shape ``[4, out, in]`` and
-    still loads, but expert *k* now returns expert *k* of the subset, which is a
-    silently wrong model. So :meth:`add` returns the stacked array only when the
-    count matches the metadata, and :meth:`leftovers` refuses a run that ended
-    with an incomplete group.
-
-    A group key is ``(layer, projection)``; the same layer's gate and down
-    projections complete independently, so memory is bounded by one projection of
-    one layer (``8 x 4096 x 14336`` at fp16 is ~1.6 GB for 8x7B) rather than by
-    the whole model.
-    """
-
-    def __init__(self, expert_count: int) -> None:
-        if expert_count <= 0:
-            raise ValueError("Expert stacking requires a positive expert count")
-        self.expert_count = expert_count
-        self._pending: dict[tuple[str, str], dict[int, np.ndarray]] = {}
-
-    def add(
-        self, layer: str, projection: str, expert: int, array: np.ndarray,
-    ) -> np.ndarray | None:
-        """Record one expert's projection; return the stack once it is complete."""
-        if not 0 <= expert < self.expert_count:
-            raise ValueError(
-                f"Expert index {expert} is outside the declared expert count "
-                f"({self.expert_count})"
-            )
-        group = self._pending.setdefault((layer, projection), {})
-        if expert in group:
-            raise ValueError(
-                f"Duplicate tensor for expert {expert} of {projection} in layer {layer}"
-            )
-        group[expert] = array
-        if len(group) < self.expert_count:
-            return None
-        if sorted(group) != list(range(self.expert_count)):
-            return None
-        stacked = np.stack([group[index] for index in range(self.expert_count)], axis=0)
-        del self._pending[(layer, projection)]
-        return stacked
-
-    def leftovers(self) -> list[str]:
-        """Groups that never completed, for a fail-closed end-of-run check."""
-        return [
-            f"layer {layer} {projection}: {len(group)} of {self.expert_count} experts"
-            for (layer, projection), group in sorted(self._pending.items())
-        ]
+_ExpertStack = ExpertStack
 
 
 def _read_mla_dims(reader: GGUFReader, arch: str) -> dict[str, int]:
-    """Read MLA dims needed to reconstruct kv_b_proj from split k_b/v_b."""
+    """Read architecture transform dimensions (MLA, rotary heads, fused QKV)."""
     def _g(key: str) -> int | None:
         return get_metadata_int(reader, f"{arch}.{key}") or get_metadata_int(reader, f"llama.{key}")
+
     n_heads = _g("attention.head_count") or 64
     qk_nope = _g("attention.qk_nope_head_dim") or 192
     v_head = _g("attention.value_length") or _g("attention.v_head_dim") or qk_nope
     dims = {"num_heads": n_heads, "qk_nope_head_dim": qk_nope, "v_head_dim": v_head}
-    if arch in LLAMA_ATTENTION_ARCHES:
-        dims["num_key_value_heads"] = _g("attention.head_count_kv") or n_heads
-    if arch == "gemma4":
-        dims["num_attention_heads"] = (
-            get_metadata_int(reader, "gemma4.attention.head_count") or 8
-        )
-        dims["num_key_value_heads"] = (
-            get_metadata_int(reader, "gemma4.attention.head_count_kv") or 1
-        )
-        dims["gemma4_head_dim"] = (
-            get_metadata_int(reader, "gemma4.attention.key_length")
-            or get_metadata_int(reader, "gemma4.attention.key_length_swa")
-            or 256
-        )
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        return adapter.read_transform_dims(reader, arch, dims)
     return dims
-
-
-def _reconstruct_kv_b(k_b: np.ndarray, v_b: np.ndarray,
-                      n_heads: int, dk_nope: int, dv: int) -> np.ndarray:
-    """Reconstruct HF kv_b_proj from GGUF split attn_k_b / attn_v_b.
-
-    HF kv_b_proj.weight is [n_heads*(dk_nope+dv), kv_lora] and is consumed by
-    reshaping per-head to [n_heads, dk_nope+dv, kv_lora], then splitting nope-K
-    (first dk_nope) from V (last dv) within each head. GGUF stores k_b
-    ([n_heads*dk_nope, kv_lora]) and v_b ([n_heads*dv, kv_lora]) head-major, so
-    the inverse is: reshape each to [n_heads, dim, kv_lora], concat along dim 1,
-    flatten back to [n_heads*(dk_nope+dv), kv_lora].
-    """
-    if k_b.ndim != 2 or v_b.ndim != 2:
-        raise ValueError(f"kv_b reconstruction expects 2D k_b/v_b, got {k_b.ndim}D/{v_b.ndim}D")
-    kv_lora = k_b.shape[1]
-    if v_b.shape[1] != kv_lora:
-        raise ValueError(f"kv_lora mismatch: k_b has {kv_lora}, v_b has {v_b.shape[1]}")
-    k = k_b.reshape(n_heads, dk_nope, kv_lora)
-    v = v_b.reshape(n_heads, dv, kv_lora)
-    kv = np.concatenate([k, v], axis=1)  # [n_heads, dk_nope+dv, kv_lora]
-    return cast(np.ndarray, kv.reshape(n_heads * (dk_nope + dv), kv_lora).astype(k_b.dtype))
 
 
 def _plan_tensor_emit(gguf_name: str, arr: np.ndarray, arch: str,
@@ -2328,129 +1161,19 @@ def _plan_tensor_emit(gguf_name: str, arr: np.ndarray, arch: str,
                       pending_kv_b: dict[str, dict[str, np.ndarray]],
                       pending_qkv: dict[str, dict[str, np.ndarray]],
                       *,
-                      expert_stack: _ExpertStack | None = None,
+                      expert_stack: ExpertStack | None = None,
                       ) -> list[tuple[str, np.ndarray]]:
-    """Decide output (hf_name, arr) pairs for one source GGUF tensor.
-
-    Handles arch-specific multi-tensor transforms:
-      * Split attn_k_b/attn_v_b (deepseek2/3, glm4moe, and glm-dsa fallback when
-        the combined attn_kv_b is absent) -> combined kv_b_proj via per-head
-        interleave (_reconstruct_kv_b).
-      * glm-dsa stacked ffn_*_exps -> per-expert mlp.experts.{e}.{kind}_proj.
-      * Legacy per-expert Mixtral (``ffn_gate.3.weight``) -> one stacked
-        ``block_sparse_moe.switch_mlp.gate_proj.weight`` once every expert has
-        arrived (``expert_stack``).
-
-    Returns [] when the tensor is buffered (waiting for its kv_b pair, or for the
-    rest of its experts).
-    """
-    arr = _restore_architecture_tensor(gguf_name, arr, arch)
-    if arch in LLAMA_ATTENTION_ARCHES and re.fullmatch(r"blk\.\d+\.attn_[qk]\.weight", gguf_name):
-        heads = (
-            mla_dims["num_key_value_heads"] if ".attn_k." in gguf_name
-            else mla_dims["num_heads"]
+    """Decide output (hf_name, arr) pairs for one source GGUF tensor via the adapter."""
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is not None:
+        state = TransformState(
+            dims=mla_dims,
+            pending_kv_b=pending_kv_b,
+            pending_qkv=pending_qkv,
+            expert_stack=expert_stack,
         )
-        rows = arr.shape[0] if arr.ndim == 2 else 0
-        if rows and heads <= 0:
-            raise ValueError(f"Invalid Llama head count for {gguf_name}: {heads}")
-        # llama.cpp stores Q/K row-interleaved per rotary pair, so they have to be
-        # un-permuted for MLX. Synthetic fixtures (and degenerate exports) can
-        # declare more heads than the tensor has rows; there is no head layout to
-        # restore in that case, so leave the tensor untouched.
-        if rows and rows >= heads:
-            if rows % (2 * heads):
-                raise ValueError(
-                    f"Invalid Llama rotary projection shape: {gguf_name}: {arr.shape} "
-                    f"cannot be split into {heads} heads with an even head_dim"
-                )
-            arr = arr.reshape(heads, rows // (2 * heads), 2, arr.shape[1])
-            arr = arr.swapaxes(1, 2).reshape(rows, -1)
-        elif arr.ndim != 2:
-            raise ValueError(f"Invalid Llama rotary projection shape: {gguf_name}: {arr.shape}")
-    if arch == "qwen2moe" and re.fullmatch(r"blk\.\d+\.ffn_gate_inp_shexp\.weight", gguf_name):
-        arr = arr.reshape(1, -1)
-
-    # Some Gemma4 exporters fuse full-attention Q/K/V projections. MLX-LM's
-    # Gemma4 attention module keeps these as independent linear layers.
-    match = re.fullmatch(r"blk\.(\d+)\.attn_qkv\.weight", gguf_name)
-    if match and arch == "gemma4":
-        layer_idx = match.group(1)
-        heads = mla_dims["num_attention_heads"]
-        kv_heads = mla_dims["num_key_value_heads"]
-        head_dim = mla_dims["gemma4_head_dim"]
-        q_size = heads * head_dim
-        kv_size = kv_heads * head_dim
-        if arr.shape[0] == q_size + 2 * kv_size:
-            q, k, v = np.split(arr, [q_size, q_size + kv_size], axis=0)
-            return [
-                (f"model.layers.{layer_idx}.self_attn.q_proj.weight", q),
-                (f"model.layers.{layer_idx}.self_attn.k_proj.weight", k),
-                (f"model.layers.{layer_idx}.self_attn.v_proj.weight", v),
-            ]
-        if arr.shape[0] == q_size + kv_size:
-            q, k = np.split(arr, [q_size], axis=0)
-            return [
-                (f"model.layers.{layer_idx}.self_attn.q_proj.weight", q),
-                (f"model.layers.{layer_idx}.self_attn.k_proj.weight", k),
-            ]
-        raise ValueError(f"Invalid Gemma4 fused QKV shape: {gguf_name}: {arr.shape}")
-
-    # --- Phi-3 split Q/K/V -> fused qkv_proj ---
-    match = re.fullmatch(r"blk\.(\d+)\.attn_(q|k|v)\.weight", gguf_name)
-    if match and arch in PHI_ARCHES:
-        layer_idx, projection = match.groups()
-        buf = pending_qkv.setdefault(layer_idx, {})
-        buf[projection] = arr
-        if all(name in buf for name in ("q", "k", "v")):
-            fused = np.concatenate([buf["q"], buf["k"], buf["v"]], axis=0)
-            del pending_qkv[layer_idx]
-            return [(f"model.layers.{layer_idx}.self_attn.qkv_proj.weight", fused)]
-        return []
-
-    # --- Split kv_b -> combined kv_b_proj ---
-    m = re.match(r"blk\.(\d+)\.attn_(k_b|v_b)(?:\.weight)?$", gguf_name)
-    if m and arch in ("deepseek2", "deepseek3", "glm-dsa", "glm4moe"):
-        layer_idx = m.group(1)
-        which = "k" if m.group(2) == "k_b" else "v"
-        buf = pending_kv_b.setdefault(layer_idx, {})
-        buf[which] = arr
-        if "k" in buf and "v" in buf:
-            combined = _reconstruct_kv_b(
-                buf["k"], buf["v"], mla_dims["num_heads"],
-                mla_dims["qk_nope_head_dim"], mla_dims["v_head_dim"])
-            del pending_kv_b[layer_idx]
-            return [(f"model.layers.{layer_idx}.self_attn.kv_b_proj.weight", combined)]
-        return []  # buffered until the pair arrives
-
-    # --- Mixtral legacy per-expert export: ffn_{gate,up,down}.{e}.weight ---
-    if arch == "mixtral" and (m := re.fullmatch(
-        r"blk\.(\d+)\.ffn_(gate|up|down)\.(\d+)\.weight", gguf_name
-    )):
-        layer_idx, projection, expert = m.group(1), m.group(2), int(m.group(3))
-        if expert_stack is None:
-            raise RuntimeError(
-                "Per-expert Mixtral tensors need an expert stacker; this is a "
-                "converter wiring error, not a property of the GGUF"
-            )
-        stacked = expert_stack.add(layer_idx, projection, expert, arr)
-        if stacked is None:
-            return []
-        return [(
-            f"model.layers.{layer_idx}.block_sparse_moe.switch_mlp.{projection}_proj.weight",
-            stacked,
-        )]
-
-    # --- glm-dsa per-expert split: stacked ffn_*_exps [n_exp, out, in] ---
-    if arch == "glm-dsa":
-        m = re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps(?:\.weight)?$", gguf_name)
-        if m and arr.ndim == 3:
-            layer_idx, kind = m.group(1), m.group(2)
-            return [
-                (f"model.layers.{layer_idx}.mlp.experts.{e}.{kind}_proj.weight", arr[e])
-                for e in range(arr.shape[0])
-            ]
-
-    # --- default 1:1 rename ---
+        return adapter.plan_tensor_emit(gguf_name, arr, arch, state)
+    arr = _restore_architecture_tensor(gguf_name, arr, arch)
     return [(_map_tensor_name(gguf_name, arch), arr)]
 
 
@@ -2875,7 +1598,8 @@ def _preserve_rotary_heads(
     gguf_name: str, arch: str, num_heads: int | None, kv_heads: int | None
 ) -> int | None:
     """Head count whose rotary row-interleave applies to this tensor, if any."""
-    if arch not in LLAMA_ATTENTION_ARCHES:
+    adapter = DEFAULT_REGISTRY.get(arch)
+    if adapter is None or not adapter.preserve.rotary_interleave_qk:
         return None
     if re.fullmatch(r"blk\.\d+\.attn_q\.weight", gguf_name):
         return num_heads
@@ -3273,8 +1997,9 @@ def _convert_preserved(
 
     reader = GGUFReader(gguf_path)
     arch = detect_architecture(reader)
-    if arch not in PRESERVE_SOURCE_ARCHES:
-        supported = ", ".join(sorted(PRESERVE_SOURCE_ARCHES))
+    preserve_arches = DEFAULT_REGISTRY.preserve_arches
+    if arch not in preserve_arches:
+        supported = ", ".join(sorted(preserve_arches))
         print(
             f"❌ --quant-source preserve does not cover architecture '{arch}'; "
             f"supported: {supported}. Re-run with --quant-source requant."
@@ -3366,10 +2091,11 @@ def _convert_direct_quantized(
     reader = GGUFReader(str(gguf_path))
 
     arch = detect_architecture(reader)
-    if arch not in DIRECT_QUANT_SUPPORTED_ARCHES:
+    direct_arches = DEFAULT_REGISTRY.direct_quant_arches
+    if arch not in direct_arches:
         print(
             "❌ Direct quantization currently supports only: "
-            f"{', '.join(sorted(DIRECT_QUANT_SUPPORTED_ARCHES))}. Detected: {arch}"
+            f"{', '.join(sorted(direct_arches))}. Detected: {arch}"
         )
         return False
     architecture_kind = classify_architecture(reader, arch)
@@ -3495,7 +2221,7 @@ def _convert(
     # Step 2: Detect architecture & build config
     print("\n[2/5] Detecting architecture...")
     arch = detect_architecture(reader)
-    if arch not in CONVERTIBLE_ARCHES:
+    if arch not in DEFAULT_REGISTRY:
         print(f"❌ Unsupported GGUF architecture: {arch}")
         return False
     architecture_kind = classify_architecture(reader, arch)
