@@ -12,6 +12,7 @@ from .base import (
     HybridAttentionContract,
     ModelAdapter,
     MoEContract,
+    PreservePolicy,
     TransformState,
 )
 from .llama import map_llama_tensor_name
@@ -187,6 +188,7 @@ class Gemma4Adapter(ModelAdapter):
         experts_target_prefix="experts.switch_glu",
         optional=True,
     )
+    preserve = PreservePolicy(supported=True)
 
     def override_config(
         self,

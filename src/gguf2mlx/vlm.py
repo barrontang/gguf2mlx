@@ -20,6 +20,7 @@ from gguf.quants import Q4_K, dequantize
 from safetensors import safe_open
 
 from . import gguf2mlx as core
+from .quantize import gguf_codes
 from .streaming import StreamingShardWriter
 
 # Detection is deliberately broader than the conversion registry.
@@ -1145,6 +1146,8 @@ def convert_vlm(
         raise ValueError("VLM conversion output must be an empty staging directory")
     writer = _ShardWriter(output_path, max_shard_bytes)
     quantized: list[str] = []
+    preserved_bits: dict[str, int] = {}
+    preserved_qtypes: set[str] = set()
     source_precision: dict[str, dict] = {}
     qwen_tensors: dict[str, Any] = {}
 
@@ -1168,18 +1171,55 @@ def convert_vlm(
                 if source_tensor is None:
                     raise ValueError(f"Missing source tensor for precision-preserving output: {name}")
                 source_type = source_tensor.tensor_type
-                repacked = source_type == GGMLQuantizationType.Q4_K
-                source_precision[stem] = {
-                    "source_type": GGMLQuantizationType(source_type).name,
-                    "method": "repack_q4_k" if repacked else "keep_float",
-                    "bits": 4 if repacked else None,
-                    "group_size": 32 if repacked else None,
-                    "floating_dtype": dtype,
-                }
-                if not repacked:
+                qname = gguf_codes.qtype_name(source_type)
+                block = gguf_codes.block_elements(source_type) or 1
+                shape = tuple(int(dim) for dim in array.shape)
+                can_repack = qname is not None and len(shape) == 2 and (shape[1] % block == 0)
+                if not can_repack:
+                    non_affine = gguf_codes.non_affine_reason(source_type)
+                    entry: dict[str, Any] = {
+                        "source_type": GGMLQuantizationType(source_type).name,
+                        "method": "keep_float",
+                        "bits": None,
+                        "group_size": None,
+                        "floating_dtype": dtype,
+                    }
+                    if non_affine is not None:
+                        entry["reason"] = non_affine
+                    source_precision[stem] = entry
                     writer.add(name, _cast_finite(array, name, dtype))
                     return
-                packed, scales, biases = _repack_q4_k(source_tensor, dtype)
+                if source_type == GGMLQuantizationType.Q4_K:
+                    packed, scales, biases = _repack_q4_k(source_tensor, dtype)
+                    bits, exact = 4, True
+                else:
+                    mapped = gguf_codes.map_tensor(
+                        source_tensor.data, source_type, shape, floating_dtype=dtype
+                    )
+                    if not mapped.exact:
+                        source_precision[stem] = {
+                            "source_type": GGMLQuantizationType(source_type).name,
+                            "method": "keep_float",
+                            "bits": None,
+                            "group_size": None,
+                            "floating_dtype": dtype,
+                            "reason": "sub_block_scales_disagree",
+                        }
+                        writer.add(name, _cast_finite(array, name, dtype))
+                        return
+                    packed, scales, biases = mapped.packed, mapped.scales, mapped.biases
+                    bits, exact = int(mapped.bits), True
+                assert qname is not None
+                preserved_bits[stem] = bits
+                preserved_qtypes.add(qname)
+                source_precision[stem] = {
+                    "source_type": GGMLQuantizationType(source_type).name,
+                    "method": f"repack_{qname.lower()}",
+                    "bits": bits,
+                    "group_size": gguf_codes.AFFINE_GROUP_SIZE,
+                    "exact": exact,
+                    "floating_dtype": dtype,
+                }
             else:
                 packed, scales, biases = core._quantize_affine_4bit(
                     array, q_group_size, tensor_name=name,
@@ -1376,18 +1416,32 @@ def convert_vlm(
     if direct_quant:
         if not quantized:
             raise ValueError(
-                "Source-preserving conversion requires Q4_K language projections"
+                "Source-preserving conversion requires affine-mappable GGUF language projections "
+                "(Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K/Q8_0)"
                 if preserve_source_quant else
                 "VLM direct quantization found no supported language projections"
             )
+        if preserve_source_quant and preserved_bits:
+            histogram: dict[int, int] = {}
+            for bits in preserved_bits.values():
+                histogram[bits] = histogram.get(bits, 0) + 1
+            default_bits = max(histogram.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        else:
+            default_bits = q_bits
         quantization: dict[str, Any] = {
-            "group_size": 32 if preserve_source_quant else q_group_size,
-            "bits": q_bits, "mode": q_mode,
+            "group_size": gguf_codes.AFFINE_GROUP_SIZE if preserve_source_quant else q_group_size,
+            "bits": default_bits, "mode": q_mode,
         }
         if preserve_source_quant:
             for stem, info in sorted(source_precision.items()):
                 if info["method"] == "keep_float":
                     quantization[stem] = False
+                elif info["bits"] != default_bits:
+                    quantization[stem] = {
+                        "bits": int(info["bits"]),
+                        "group_size": gguf_codes.AFFINE_GROUP_SIZE,
+                        "mode": q_mode,
+                    }
         config["quantization"] = quantization
         config["vision_config"]["skip_vision"] = True
     _write_json(output_path / "config.json", config)
@@ -1412,7 +1466,11 @@ def convert_vlm(
         "vision_layout": dict(getattr(qwen, "layout_report", {})) if qwen else {},
         "quantization": {
             "method": (
-                "preserve_source_q4_k" if preserve_source_quant else
+                (
+                    "preserve_source_q4_k"
+                    if preserved_qtypes == {"Q4_K"}
+                    else "preserve_source_affine"
+                ) if preserve_source_quant else
                 "dequantize_then_affine" if direct_quant else "none"
             ),
             "language_modules": quantized, "vision": dtype, "projector": dtype,

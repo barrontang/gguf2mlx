@@ -167,6 +167,16 @@ class ModelAdapter:
         """Whether this architecture is unconditionally an MoE model."""
         return self.moe is not None and not self.moe.optional
 
+    def is_hybrid_float_only(self, gguf_name: str) -> bool:
+        """Whether *gguf_name* is a hybrid-attention/SSM state tensor that must stay float."""
+        if self.hybrid is None or not self.hybrid.float_only_patterns:
+            return False
+        parts = set(gguf_name.split("."))
+        return any(
+            pattern in parts or gguf_name == pattern
+            for pattern in self.hybrid.float_only_patterns
+        )
+
     def validate_variant(self, reader: GGUFReader, arch: str) -> str | None:
         """Return an actionable error message if a variant is unsupported."""
         return None

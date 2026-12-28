@@ -1614,10 +1614,9 @@ def _preserve_skip_reason(
     *,
     allow_stacked_3d: bool = False,
     protect_router: bool = False,
+    hybrid_float_only: bool = False,
 ) -> str | None:
     """Why a tensor cannot keep its GGUF codes, or ``None`` if it can."""
-    if protect_router:
-        return "moe_router_protected"
     qname = gguf_codes.qtype_name(qtype)
     if qname is None:
         # A known-but-unmappable type gets its own reason so the report tells a
@@ -1632,11 +1631,18 @@ def _preserve_skip_reason(
     block = gguf_codes.block_elements(qtype) or 1
     if shape[-1] % block:
         return "row_length_not_block_aligned"
+    if protect_router:
+        return "moe_router_protected"
+    if hybrid_float_only:
+        return "hybrid_float_only"
     return None
 
 
 def _check_preserve_viability(
-    reader: GGUFReader, *, allow_stacked_3d: bool = False
+    reader: GGUFReader,
+    *,
+    allow_stacked_3d: bool = False,
+    adapter: Any = None,
 ) -> None:
     """Refuse a preserve run that cannot deliver what the mode promises.
 
@@ -1677,6 +1683,9 @@ def _check_preserve_viability(
             allow_stacked_3d=allow_stacked_3d,
             protect_router=(
                 allow_stacked_3d and classify_tensor(str(tensor.name)) == "router"
+            ),
+            hybrid_float_only=(
+                adapter is not None and adapter.is_hybrid_float_only(str(tensor.name))
             ),
         ) is None:
             preservable += int(tensor.n_bytes)
@@ -1747,7 +1756,7 @@ def extract_and_convert_weights_preserve(
     allow_stacked_3d = bool(
         adapter is not None and adapter.moe is not None and adapter.moe.stacked_experts
     )
-    _check_preserve_viability(reader, allow_stacked_3d=allow_stacked_3d)
+    _check_preserve_viability(reader, allow_stacked_3d=allow_stacked_3d, adapter=adapter)
 
     float_layout: dict[str, dict[str, str]] = {}
     preserve_plan: dict[str, dict[str, Any]] = {}
@@ -1775,11 +1784,15 @@ def extract_and_convert_weights_preserve(
             qtype_counts[qtype_key] = qtype_counts.get(qtype_key, 0) + 1
 
             is_router = allow_stacked_3d and classify_tensor(gguf_name, name) == "router"
+            is_hybrid_float = (
+                adapter is not None and adapter.is_hybrid_float_only(gguf_name)
+            )
             skip = _preserve_skip_reason(
                 shape,
                 qtype,
                 allow_stacked_3d=allow_stacked_3d,
                 protect_router=is_router,
+                hybrid_float_only=is_hybrid_float,
             )
             mapped = None
             tier = "exact"

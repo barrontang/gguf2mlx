@@ -284,3 +284,232 @@ def test_moe_preserve_reuses_3d_expert_codes_and_protects_router(
         assert exp_w.shape == (experts, inter, hidden * 4 // 32)
         assert exp_s.shape == (experts, inter, hidden // 32)
         assert exp_b.shape == (experts, inter, hidden // 32)
+
+
+def test_hybrid_float_only_contract_protects_quantized_ssm_tensors(tmp_path: Path) -> None:
+    """Quantized hybrid state tensors matching HybridAttentionContract stay float."""
+    from gguf.constants import GGMLQuantizationType
+    from gguf.quants import quantize
+
+    arch_id = "test_hybrid_preserve"
+
+    class _HybridPreserveAdapter(ModelAdapter):
+        name = arch_id
+        arch_ids = (arch_id,)
+        hf_model_types: ClassVar[dict[str, str]] = {arch_id: "test_hybrid"}
+        strict_tensors = True
+        hybrid = HybridAttentionContract(
+            attention_types=("full_attention", "linear_attention"),
+            float_only_patterns=("ssm_state",),
+        )
+        preserve = PreservePolicy(supported=True)
+
+        def map_tensor_name(self, gguf_name: str, arch: str) -> str:
+            if gguf_name == "blk.0.ssm_state.weight":
+                return "model.layers.0.linear_attn.state.weight"
+            return map_llama_tensor_name(gguf_name)
+
+    register_adapter(_HybridPreserveAdapter())
+    try:
+        gguf_path = tmp_path / "hybrid.gguf"
+        out_dir = tmp_path / "hybrid_out"
+        hidden = 64
+        writer = GGUFWriter(str(gguf_path), arch_id)
+        writer.add_name("Hybrid Preserve")
+        writer.add_uint32(f"{arch_id}.vocab_size", 16)
+        writer.add_uint32(f"{arch_id}.embedding_length", hidden)
+        writer.add_uint32(f"{arch_id}.block_count", 1)
+        writer.add_uint32(f"{arch_id}.attention.head_count", 2)
+        writer.add_uint32(f"{arch_id}.attention.head_count_kv", 2)
+        writer.add_uint32(f"{arch_id}.feed_forward_length", hidden)
+        writer.add_uint32(f"{arch_id}.context_length", 64)
+        writer.add_token_list([f"t{i}" for i in range(16)])
+
+        rng = np.random.default_rng(19)
+        q40 = GGMLQuantizationType.Q4_0
+        q80 = GGMLQuantizationType.Q8_0
+        writer.add_tensor(
+            "token_embd.weight",
+            quantize(rng.standard_normal((16, hidden)).astype(np.float32), q80),
+            raw_dtype=q80,
+        )
+        writer.add_tensor("output_norm.weight", np.ones((hidden,), dtype=np.float32))
+        for proj in ("attn_q", "attn_k", "attn_v", "attn_output"):
+            writer.add_tensor(
+                f"blk.0.{proj}.weight",
+                quantize(rng.standard_normal((hidden, hidden)).astype(np.float32), q40),
+                raw_dtype=q40,
+            )
+        # Even though ssm_state is quantized Q8_0 in the GGUF, the hybrid contract keeps it float.
+        writer.add_tensor(
+            "blk.0.ssm_state.weight",
+            quantize(rng.standard_normal((hidden, hidden)).astype(np.float32), q80),
+            raw_dtype=q80,
+        )
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+        assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+        report = json.loads((out_dir / "conversion_report.json").read_text())
+        assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+        assert report["preserve"]["kept_float16"]["counts"]["hybrid_float_only"] == 1
+
+        shard = next(out_dir.glob("*.safetensors"))
+        with safe_open(str(shard), framework="numpy") as handle:
+            keys = set(handle.keys())
+            assert "model.layers.0.linear_attn.state.weight" in keys
+            assert "model.layers.0.linear_attn.state.scales" not in keys
+            assert handle.get_tensor("model.layers.0.linear_attn.state.weight").dtype == np.float16
+            assert handle.get_tensor("model.layers.0.self_attn.q_proj.weight").dtype == np.uint32
+    finally:
+        DEFAULT_REGISTRY.unregister(arch_id)
+
+
+def test_gemma4_hybrid_moe_preserve_and_non_affine_fail_closed(tmp_path: Path) -> None:
+    """Gemma4 preserves 3D MoE experts, protects router, and leaves IQ/Q2_K float."""
+    from gguf.constants import GGMLQuantizationType
+    from gguf.quants import quantize
+
+    gguf_path = tmp_path / "gemma4_moe.gguf"
+    out_dir = tmp_path / "gemma4_out"
+    hidden, inter, experts = 256, 256, 2
+
+    writer = GGUFWriter(str(gguf_path), "gemma4")
+    writer.add_name("Gemma4 Hybrid MoE")
+    writer.add_uint32("gemma4.vocab_size", 32)
+    writer.add_uint32("gemma4.embedding_length", hidden)
+    writer.add_uint32("gemma4.block_count", 1)
+    writer.add_uint32("gemma4.attention.head_count", 4)
+    writer.add_uint32("gemma4.attention.head_count_kv", 2)
+    writer.add_uint32("gemma4.feed_forward_length", inter)
+    writer.add_uint32("gemma4.expert_feed_forward_length", inter)
+    writer.add_uint32("gemma4.expert_count", experts)
+    writer.add_uint32("gemma4.expert_used_count", 1)
+    writer.add_uint32("gemma4.context_length", 128)
+    writer.add_token_list([f"t{i}" for i in range(32)])
+
+    rng = np.random.default_rng(23)
+    q40 = GGMLQuantizationType.Q4_0
+    q80 = GGMLQuantizationType.Q8_0
+    writer.add_tensor(
+        "token_embd.weight",
+        quantize(rng.standard_normal((32, hidden)).astype(np.float32), q80),
+        raw_dtype=q80,
+    )
+    writer.add_tensor("output_norm.weight", np.ones((hidden,), dtype=np.float32))
+    writer.add_tensor("blk.0.attn_norm.weight", np.ones((hidden,), dtype=np.float32))
+    writer.add_tensor(
+        "blk.0.attn_q.weight",
+        quantize(rng.standard_normal((hidden, hidden)).astype(np.float32), q40),
+        raw_dtype=q40,
+    )
+    writer.add_tensor(
+        "blk.0.ffn_gate_inp.weight",
+        quantize(rng.standard_normal((experts, hidden)).astype(np.float32), q80),
+        raw_dtype=q80,
+    )
+    for kind in ("gate", "up", "down"):
+        writer.add_tensor(
+            f"blk.0.ffn_{kind}_exps.weight",
+            quantize(rng.standard_normal((experts, inter, hidden)).astype(np.float32), q40),
+            raw_dtype=q40,
+        )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+    report = json.loads((out_dir / "conversion_report.json").read_text())
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["kept_float16"]["counts"]["moe_router_protected"] == 1
+
+    shard = next(out_dir.glob("*.safetensors"))
+    with safe_open(str(shard), framework="numpy") as handle:
+        keys = set(handle.keys())
+        assert "model.layers.0.router.proj.weight" in keys
+        assert "model.layers.0.router.proj.scales" not in keys
+        assert handle.get_tensor("model.layers.0.experts.switch_glu.gate_proj.weight").shape == (
+            experts, inter, hidden * 4 // 32
+        )
+
+
+def test_vlm_preserve_supports_mixed_affine_widths(tmp_path: Path) -> None:
+    """VLM preserve re-expresses Q8_0 + Q4_0 language projections with per-module widths."""
+    from gguf.constants import GGMLQuantizationType
+    from gguf.quants import quantize
+
+    from tests.test_vlm_qwen2 import write_fixture
+
+    fixture = write_fixture(tmp_path, k_quantized_source=True)
+    # Build a second GGUF swapping attn_v to Q8_0 (exact 8-bit) alongside Q4_K projections.
+    from gguf import GGUFReader
+
+    reader = GGUFReader(str(fixture.main))
+    mixed_gguf = tmp_path / "qwen2vl-mixed.gguf"
+    writer = GGUFWriter(str(mixed_gguf), "qwen2vl")
+    for key, field in reader.fields.items():
+        if key == "general.architecture" or key.startswith("GGUF."):
+            continue
+        val = field.contents()
+        if isinstance(val, str):
+            writer.add_string(key, val)
+        elif isinstance(val, bool):
+            writer.add_bool(key, val)
+        elif isinstance(val, int):
+            writer.add_uint32(key, val)
+        elif isinstance(val, float):
+            writer.add_float32(key, val)
+        elif isinstance(val, list) and val:
+            writer.add_array(key, val)
+
+    rng = np.random.default_rng(31)
+    q80 = GGMLQuantizationType.Q8_0
+    for tensor in reader.tensors:
+        if tensor.name == "blk.0.attn_v.weight":
+            shape = tuple(int(d) for d in reversed(tuple(tensor.shape)))
+            writer.add_tensor(
+                tensor.name,
+                quantize(rng.standard_normal(shape).astype(np.float32), q80),
+                raw_dtype=q80,
+            )
+        else:
+            writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    out_dir = tmp_path / "vlm_mixed_out"
+    assert core.convert(
+        str(mixed_gguf),
+        str(out_dir),
+        "float16",
+        mmproj=str(fixture.mmproj),
+        hf_model=str(fixture.root),
+        offline=True,
+        quantize=True,
+        direct_quant=True,
+        preserve_source_quant=True,
+    )
+    config = json.loads((out_dir / "config.json").read_text())
+    report = json.loads((out_dir / "vlm_conversion_report.json").read_text())
+    assert report["quantization"]["method"] == "preserve_source_affine"
+    policies = report["quantization"]["source_precision"]
+    assert policies["language_model.model.layers.0.self_attn.v_proj"]["method"] == "repack_q8_0"
+    assert policies["language_model.model.layers.0.self_attn.v_proj"]["bits"] == 8
+    assert config["quantization"]["bits"] == 4
+    assert config["quantization"]["language_model.model.layers.0.self_attn.v_proj"] == {
+        "bits": 8,
+        "group_size": 32,
+        "mode": "affine",
+    }
+    # Inexact Q6_K stays float16 with explicit reason in VLM preserve mode.
+    assert policies["language_model.model.layers.0.mlp.down_proj"]["method"] == "keep_float"
+    assert (
+        policies["language_model.model.layers.0.mlp.down_proj"]["reason"]
+        == "sub_block_scales_disagree"
+    )
+    assert config["quantization"]["language_model.model.layers.0.mlp.down_proj"] is False

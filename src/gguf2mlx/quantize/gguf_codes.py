@@ -153,6 +153,7 @@ PRESERVE_ARCHES = frozenset({
     "qwen3",
     "qwen2moe",
     "qwen3moe",
+    "gemma4",
     "mistral",
     # Dense Qwen3.5 uses the same linear tensors plus SSM parameters. The SSM
     # vectors and convolution are not matrices and therefore stay in float;
