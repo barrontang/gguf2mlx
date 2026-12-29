@@ -146,6 +146,14 @@ jobs:
           QUANT_SOURCE: ${{ inputs.quant_source }}
         run: |
           set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              unset HF_TOKEN
+            else
+              echo "HF_TOKEN secret is not set. Add it under Settings -> Secrets and variables -> Actions -> Repository secrets."
+              exit 1
+            fi
+          fi
           # Boolean and enum values are validated before adding literal flags.
           extra=""
           if [ "$PRIVATE" = "true" ]; then extra="$extra --private"; else extra="$extra --no-private"; fi

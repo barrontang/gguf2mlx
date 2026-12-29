@@ -115,6 +115,8 @@ def test_workflow_exposes_preserve_mode_without_requiring_macos_runner():
     body = publish_step["run"]
     assert "--quant-source preserve" in body
     assert "--dry-run" in body
+    assert "unset HF_TOKEN" in body
+    assert "HF_TOKEN secret is not set." in body
     assert 'quant_source=preserve cannot be combined with quantize=true.' in body
     # Preserve mode runs on ubuntu-latest because it is NumPy-only.
     assert JOB["runs-on"] == "${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}"
