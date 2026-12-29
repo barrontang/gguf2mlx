@@ -3,7 +3,7 @@ GGUF to MLX Converter — Convert GGUF models to MLX safetensors format
 for optimized inference on Apple Silicon devices.
 """
 
-__version__ = "2.3.0.dev0"
+__version__ = "2.3.0"
 
 from .adapters import (
     DEFAULT_REGISTRY,

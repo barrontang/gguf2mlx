@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 (2026-12-29)
+
+### Modular `ModelAdapter` architecture and registry
+
+- Extracted per-family conversion logic out of `src/gguf2mlx/gguf2mlx.py` into
+  `src/gguf2mlx/adapters/` (`base.py`, `registry.py`, `metadata.py`, `llama.py`,
+  `qwen.py`, `gemma.py`, `phi.py`, `mla.py`).
+- Added declarative `MoEContract`, `HybridAttentionContract`, and `PreservePolicy`
+  contracts, with `DEFAULT_REGISTRY` as the single source of truth for
+  convertible, strict, MoE, direct-quant, preserve, rotary-interleave, and RoPE
+  scaling capability sets.
+
+### Preserve quantization extended to MoE, hybrid-attention, and multi-width VLMs
+
+- Extended `gguf2mlx.quantize.gguf_codes` (`map_tensor(..., allow_3d=True)`,
+  `refit_tensor_to_affine`, `affine_decode`) to preserve 3D stacked MoE expert
+  tensors directly into MLX `QuantizedSwitchLinear` layout for `qwen2moe`,
+  `qwen3moe`, and `gemma4`, while keeping MoE routers (`moe_router_protected`)
+  and hybrid state/conv tensors (`hybrid_float_only`) in float16.
+- Upgraded `convert_vlm` preserve mode to support all exact affine GGUF formats
+  (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K` exact, `Q8_0`) with
+  per-module bit-width overrides in `config.json`, while keeping `IQ*`, `Q2_K`,
+  `Q3_K`, and inexact sub-block scales fail-closed in float.
+
+### Publishing workflows & Hugging Face Space
+
+- Exposed `quant_source` (`preserve` | `requant`), `dry_run`, and a free
+  one-click `workflow_dispatch` UI in `.github/workflows/publish-mlx.yml`
+  (defaulting to Linux-native `preserve` mode on `ubuntu-latest`), with an
+  upfront guard for empty `HF_TOKEN`.
+- Added a ready-to-deploy Gradio Hugging Face Space in
+  `spaces/gguf2mlx-publisher/` using HF OAuth, defaulting to `preserve`, with
+  upfront non-affine and size-cap preflight gating.
 
 ### LLaVA-NeXT converts from a real `mmproj`, and the CLIP MLP role comes from shapes
 
