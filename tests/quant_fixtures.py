@@ -84,7 +84,7 @@ def encode_q4_k(array: np.ndarray) -> np.ndarray:
         15,
     ).astype(np.uint8)
     raw = q4_k_blocks(d, dmin, scales, mins, codes)
-    return raw.reshape(array.shape[0], array.shape[1] // 256 * Q4_K_BYTES)
+    return raw.reshape(*array.shape[:-1], array.shape[-1] // 256 * Q4_K_BYTES)
 
 
 def q5_k_blocks(

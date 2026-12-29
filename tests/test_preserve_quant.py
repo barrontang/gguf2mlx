@@ -149,7 +149,7 @@ def test_audit_fails_when_the_plan_points_at_the_wrong_source(source_gguf, tmp_p
     }
 
 
-@pytest.mark.parametrize("arch", ["deepseek2", "glm4moe", "stablelm"])
+@pytest.mark.parametrize("arch", ["deepseek2", "deepseek3", "glm4moe"])
 def test_preserve_fails_closed_for_unsupported_architectures(tmp_path, capsys, arch):
     source = write_llama_gguf(tmp_path / f"{arch}.gguf", arch=arch, seed=5)
     destination = tmp_path / "out"
@@ -219,7 +219,7 @@ def test_unknown_fallback_is_rejected(source_gguf, tmp_path, capsys):
     assert "--preserve-fallback" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("arch", ["llama", "qwen2", "qwen3", "mistral"])
+@pytest.mark.parametrize("arch", ["llama", "qwen2", "qwen3", "mistral", "stablelm"])
 def test_preserve_is_supported_for_the_documented_architectures(tmp_path, arch):
     source = write_llama_gguf(tmp_path / f"{arch}.gguf", arch=arch, seed=11)
     destination = tmp_path / "out"

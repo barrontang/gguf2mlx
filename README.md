@@ -100,12 +100,12 @@ Q6_K, whose 16-value sub-block scales cannot fit a 32-value group when they
 disagree, is re-fitted at the source width and gated separately, keeping a Q6_K
 artifact at **1.067x** the GGUF instead of the 2.4x the old FP16 fallback
 produced (`--preserve-fallback 8bit|float16` trades error for size). It fails
-closed for anything outside `llama`, `mistral`, `qwen2`, `qwen3`, `qwen2moe`,
-`qwen3moe`, `gemma`, `gemma2`, `gemma3`, `gemma4`, `phi3`, `phi4`, the
-Qwen3.5-family hybrid layouts (`qwen35`/`qwen36`/`qwen38` and aliases), and
-multi-width VLMs. MoE routers and Qwen3.5 SSM vectors/`conv1d` remain in float
-because they are not affine matrices; projection and 3D expert tensors keep
-their codes.
+closed for anything outside `llama`, `mistral`, `mixtral`, `stablelm`, `qwen2`,
+`qwen3`, `qwen2moe`, `qwen3moe`, `gemma`, `gemma2`, `gemma3`, `gemma4`, `phi3`,
+`phi4`, the Qwen3.5-family hybrid layouts (`qwen35`/`qwen36`/`qwen38` and
+aliases), and multi-width VLMs. MoE routers and Qwen3.5 SSM vectors/`conv1d`
+remain in float because they are not affine matrices; projection and 3D expert
+tensors keep their codes.
 Numbers and tolerances: [Preserve tier](docs/quality-gates.md#preserve-tier).
 
 ```bash
@@ -145,7 +145,7 @@ real-checkpoint validation.
 | Family | GGUF architecture IDs | Convert | End-to-end evidence |
 |---|---|---|---|
 | Llama | `llama`, `mistral` | ✅ + preserve | Llama-3.2-1B Q4_0/Q4_K_M/Q8_0 in the pinned load matrix |
-| Mixtral | `mixtral`, or `llama` + `llama.expert_count` | ✅ | both on-disk layouts; names checked against `mlx_lm.models.mixtral` |
+| Mixtral | `mixtral`, or `llama` + `llama.expert_count` | ✅ + preserve | both on-disk layouts; names checked against `mlx_lm.models.mixtral` |
 | Qwen | `qwen2`, dense `qwen3` | ✅ + preserve | Qwen2.5-0.5B, Qwen3-0.6B in the pinned load matrix |
 | Qwen3.5 family | `qwen35` + aliases | ✅ + preserve | Qwen3.5-0.8B Q4_K_M preserve case in the pinned load matrix |
 | Qwen MoE | `qwen2moe`, `qwen3moe` | ✅ + preserve | real GGUF: Qwen1.5-MoE, Qwen3-30B-A3B |
@@ -153,7 +153,7 @@ real-checkpoint validation.
 | GLM | `glm4moe`, `glm-dsa` | ✅ / ⚠️ experimental | none |
 | Gemma | `gemma`, `gemma2`, `gemma3`, text `gemma4` | ✅ + preserve | Gemma-2-2B in the pinned matrix; others fixtures |
 | Phi | `phi3` (Phi-3, Phi-4) | ✅ + preserve | Phi-3-mini in the pinned matrix |
-| StableLM | `stablelm` | ✅ | none |
+| StableLM | `stablelm` | ✅ + preserve | none |
 | LLaVA / LLaVA-NeXT / Qwen2-VL / Qwen2.5-VL / Qwen3-VL / MiniCPM-V | mmproj pairs | ✅ + preserve | Qwen2-VL-2B real-image acceptance; LLaVA-NeXT, Qwen2.5-VL-3B, and Qwen3-VL-2B tensor-exact vs HF |
 
 `preserve` means `--quant-source preserve` is available (Q4_0, Q4_1, Q5_0, Q5_1,

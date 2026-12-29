@@ -149,6 +149,9 @@ AFFINE_GROUP_SIZE = 32
 #: transforming a quantized payload. Everything else fails closed in the CLI.
 PRESERVE_ARCHES = frozenset({
     "llama",
+    "mistral",
+    "mixtral",
+    "stablelm",
     "qwen2",
     "qwen3",
     "qwen2moe",
@@ -159,7 +162,6 @@ PRESERVE_ARCHES = frozenset({
     "gemma4",
     "phi3",
     "phi4",
-    "mistral",
     # Dense Qwen3.5 uses the same linear tensors plus SSM parameters. The SSM
     # vectors and convolution are not matrices and therefore stay in float;
     # only the quantized projections are re-expressed on MLX's affine grid.

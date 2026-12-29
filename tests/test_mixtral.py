@@ -90,19 +90,107 @@ def test_a_dense_llama_stays_dense(tmp_path):
 
 
 @pytest.mark.parametrize("layout", ["legacy", "stacked"])
-def test_preserve_refuses_mixtral_rather_than_mismapping_it(tmp_path, layout):
-    """`preserve` never covered this family, and detection is what says so.
+def test_preserve_mixtral_handles_stacked_and_legacy_layouts(tmp_path, layout):
+    """Mixtral preserve keeps 3D stacked experts quantized and stacks legacy per-expert tensors."""
+    from gguf import GGMLQuantizationType, GGUFWriter
 
-    Resolving an 8x7B file to `llama` -- which *is* a preserve architecture --
-    is how `--quant-source preserve` used to accept one and re-emit its expert
-    tensors under names nothing loads. Naming the architecture correctly turns
-    that silent miss-map into a refusal that points at the working mode.
-    """
-    gguf_path = write_mixtral_gguf(tmp_path / "model.gguf", layout=layout)
-    output = tmp_path / "out"
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
 
-    assert core.convert(str(gguf_path), str(output), quant_source="preserve") is False
-    assert not (output / "model.safetensors.index.json").exists()
+    hidden, inter, vocab, experts = 256, 256, 32, 2
+    rng = np.random.default_rng(31 if layout == "stacked" else 37)
+    gguf_path = tmp_path / f"mixtral_{layout}.gguf"
+    writer = GGUFWriter(str(gguf_path), "llama")
+    writer.add_name(f"synthetic-mixtral-{layout}")
+    writer.add_uint32("llama.vocab_size", vocab)
+    writer.add_uint32("llama.embedding_length", hidden)
+    writer.add_uint32("llama.block_count", 1)
+    writer.add_uint32("llama.attention.head_count", 4)
+    writer.add_uint32("llama.attention.head_count_kv", 2)
+    writer.add_uint32("llama.feed_forward_length", inter)
+    writer.add_uint32("llama.expert_feed_forward_length", inter)
+    writer.add_uint32("llama.expert_count", experts)
+    writer.add_uint32("llama.expert_used_count", 2)
+    writer.add_uint32("llama.context_length", 128)
+    writer.add_float32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(*shape: int) -> np.ndarray:
+        return rng.standard_normal(shape).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight", encode_q8_0(_mat(vocab, hidden)), raw_dtype=GGMLQuantizationType.Q8_0
+    )
+    writer.add_tensor(
+        "output.weight", encode_q8_0(_mat(vocab, hidden)), raw_dtype=GGMLQuantizationType.Q8_0
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    # Router (quantized in source, must be protected in float16)
+    writer.add_tensor(
+        "blk.0.ffn_gate_inp.weight",
+        encode_q8_0(_mat(experts, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    if layout == "stacked":
+        for proj, rows, cols in (
+            ("gate", inter, hidden),
+            ("up", inter, hidden),
+            ("down", hidden, inter),
+        ):
+            writer.add_tensor(
+                f"blk.0.ffn_{proj}_exps.weight",
+                encode_q4_k(_mat(experts, rows, cols)),
+                raw_dtype=GGMLQuantizationType.Q4_K,
+            )
+    else:
+        for expert in range(experts):
+            for proj, rows, cols in (
+                ("gate", inter, hidden),
+                ("up", inter, hidden),
+                ("down", hidden, inter),
+            ):
+                writer.add_tensor(
+                    f"blk.0.ffn_{proj}.{expert}.weight",
+                    encode_q4_k(_mat(rows, cols)),
+                    raw_dtype=GGMLQuantizationType.Q4_K,
+                )
+
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("blk.0.ffn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    output = tmp_path / f"out_{layout}"
+    assert core.convert(str(gguf_path), str(output), quant_source="preserve") is True
+    report = json.loads((output / "conversion_report.json").read_text())
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["kept_float16"]["counts"]["moe_router_protected"] == 1
+    assert report["preserve"]["plan"]["model.layers.0.self_attn.q_proj.weight"]["rows"] == "rotary"
+    if layout == "stacked":
+        assert report["preserve"]["preserved_by_qtype"] == {"Q4_K": 7, "Q8_0": 2}
+        assert "model.layers.0.block_sparse_moe.switch_mlp.gate_proj.weight" in report["preserve"]["plan"]
+    else:
+        assert report["preserve"]["preserved_by_qtype"] == {"Q4_K": 4, "Q8_0": 2}
+        assert report["preserve"]["kept_float16"]["counts"]["per_expert_stacked_source"] == 6
+        assert (
+            report["tensor_layout"]["model.layers.0.block_sparse_moe.switch_mlp.gate_proj.weight"]["layout"]
+            == "transformed"
+        )
+    assert report["source_tensors_without_output"] == []
 
 
 # --- config ------------------------------------------------------------------

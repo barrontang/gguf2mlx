@@ -19,7 +19,7 @@ Qwen2.5-VL, Qwen3-VL, and a dense MiniCPM-V 4.7 1B adapter.
 | Family | GGUF architecture IDs | Conversion | End-to-end | MoE | Mixed precision | `.mlx` bundle | VLM |
 |---|---|---|---|---|---|---|---|
 | Llama | `llama`, `mistral` | ✅ | ✅ Llama-3.2-1B Q4_0/Q4_K_M/Q8_0 real GGUF in CI | ❌ | — | ✅ generic package/verify | ❌ |
-| Mixtral | `mixtral`, or `llama` with `llama.expert_count > 0` | ✅ both on-disk layouts (requant only; `preserve` refuses it) | ✅ fixture-pinned name and shape conformance against `mlx_lm.models.mixtral`; no pinned real GGUF (smallest public quant is ~18 GB) | ✅ | — | ✅ generic package/verify | ❌ |
+| Mixtral | `mixtral`, or `llama` with `llama.expert_count > 0` | ✅ + preserve (both on-disk layouts) | ✅ fixture-pinned name and shape conformance against `mlx_lm.models.mixtral`; no pinned real GGUF (smallest public quant is ~18 GB) | ✅ | — | ✅ generic package/verify | ❌ |
 | Qwen | `qwen2`, dense `qwen3` | ✅ | ✅ Qwen2.5-0.5B Q4_0/Q4_K_M/Q8_0 and Qwen3-0.6B Q8_0 in CI | ❌ | — | ✅ generic package/verify | ❌ |
 | Qwen3.5 family | `qwen35`; aliases `qwen3_5`, `qwen3.5`, `qwen36`, `qwen3_6`, `qwen3.6`, `qwen38`, `qwen3_8`, `qwen3.8` | ✅ dense layouts + preserve | ✅ Qwen3.5-0.8B Q4_K_M preserve: local run passes convert → weight gate → preserve gate → `mlx_lm.load` → finite logits (nightly job pending); aliases fixture-tested | ❌ | — | ✅ generic package/verify | ❌ |
 | Qwen MoE | `qwen2moe`, `qwen3moe` | ✅ + preserve | ✅ Qwen1.5 and Qwen3-30B-A3B real-GGUF uniform 4-bit smoke tests | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
@@ -27,7 +27,7 @@ Qwen2.5-VL, Qwen3-VL, and a dense MiniCPM-V 4.7 1B adapter.
 | GLM | `glm4moe` | ✅ | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | Gemma | `gemma`, `gemma2`, `gemma3`, text-only `gemma4` | ✅ + preserve | ✅ Gemma-2-2B Q4_K_M/Q8_0 real GGUF in CI (`gemma`, `gemma3`, `gemma4` stay fixture-only) | Gemma4 MoE layout supported | — | ✅ generic package/verify | ❌ |
 | Phi | `phi3` (Phi-3 and Phi-4; Phi-4 alias) | ✅ + preserve (Phi-3 4K/LongRoPE and Phi-4 fixtures) | ✅ Phi-3-mini Q4_K_M/Q8_0 real GGUF in CI plus synthetic GGUF | ❌ | — | ✅ generic package/verify | ❌ |
-| StableLM | `stablelm` | ✅ | ❌ | ❌ | — | ✅ generic package/verify | ❌ |
+| StableLM | `stablelm` | ✅ + preserve | ❌ | ❌ | — | ✅ generic package/verify | ❌ |
 | GLM | `glm-dsa` | ⚠️ experimental | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | LLaVA | `llava`, or `llama` + CLIP/mmproj | ✅ direct/hybrid fixture-validated | Tiny image-path parity; pretrained quality unverified | ❌ | Language-only 4-bit | ✅ generic package/verify | ✅ Llama + CLIP only |
 | LLaVA-NeXT (anyres) | `llava_next` + CLIP-L/336 `mmproj` | ✅ direct (no HF vision) | ✅ llava-v1.6-vicuna-7b Q4_K_M + F16 mmproj: 378/378 mmproj tensors consumed, 380/380 emitted names match the HF index by name and shape, 375/375 tower parameters load strictly into mlx-vlm and the tower runs. The text half must come from the same HF checkpoint: llama.cpp's LLaVA exports drop the `<image>` row and are refused by name | ❌ | Not measured | ✅ generic package/verify | ✅ CLIP + anyres projector + `model.image_newline` |

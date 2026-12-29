@@ -126,7 +126,7 @@ class MixtralAdapter(LlamaAdapter):
         supports_per_expert_stacking=True,
         metadata_namespace="llama",
     )
-    preserve = PreservePolicy(supported=False, rotary_interleave_qk=True)
+    preserve = PreservePolicy(supported=True, rotary_interleave_qk=True)
 
     def prepare_config_reader(
         self, reader: GGUFReader, arch: str
@@ -218,6 +218,7 @@ class StableLMAdapter(ModelAdapter):
     hf_model_types: ClassVar[dict[str, str]] = {"stablelm": "stablelm"}
     direct_quant_supported = True
     rope_scaling_supported = True
+    preserve = PreservePolicy(supported=True)
 
     def override_config(
         self,
