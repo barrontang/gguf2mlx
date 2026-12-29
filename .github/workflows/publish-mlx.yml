@@ -10,6 +10,51 @@ name: Convert GGUF and publish MLX
 # macOS Apple Silicon runner.
 
 on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Source Hugging Face GGUF repository (e.g. bartowski/Model-GGUF)
+        required: true
+        type: string
+      gguf_file:
+        description: GGUF filename (or any shard of a split set)
+        required: true
+        type: string
+      destination_repo:
+        description: Destination Hugging Face MLX repository (e.g. your-user/Model-MLX)
+        required: true
+        type: string
+      source_revision:
+        description: Source branch, tag, or commit SHA
+        default: main
+        type: string
+      quant_source:
+        description: preserve keeps GGUF blocks on Linux (recommended); requant emits FP16
+        default: preserve
+        type: choice
+        options:
+          - preserve
+          - requant
+      private:
+        description: Create new destination repository as private
+        default: true
+        type: boolean
+      dry_run:
+        description: Convert and inspect without creating or uploading to destination repo
+        default: false
+        type: boolean
+      quantize:
+        description: Opt in to lossy affine 4-bit direct quantization (requires macOS runner)
+        default: false
+        type: boolean
+      runner:
+        description: macOS Apple Silicon runner used only when quantize is true
+        default: macos-15
+        type: string
+      converter_version:
+        description: Published gguf2mlx version to install
+        default: "2.2.0"
+        type: string
   workflow_call:
     inputs:
       source_repo:
@@ -31,6 +76,10 @@ on:
       private:
         description: Create new destination repositories as private
         default: true
+        type: boolean
+      dry_run:
+        description: Convert and inspect without creating or uploading to destination repo
+        default: false
         type: boolean
       quantize:
         description: Opt in to lossy affine 4-bit direct quantization instead of FP16
@@ -92,6 +141,7 @@ jobs:
           SOURCE_REVISION: ${{ inputs.source_revision }}
           DESTINATION_REPO: ${{ inputs.destination_repo }}
           PRIVATE: ${{ inputs.private }}
+          DRY_RUN: ${{ inputs.dry_run }}
           QUANTIZE: ${{ inputs.quantize }}
           QUANT_SOURCE: ${{ inputs.quant_source }}
         run: |
@@ -99,6 +149,7 @@ jobs:
           # Boolean and enum values are validated before adding literal flags.
           extra=""
           if [ "$PRIVATE" = "true" ]; then extra="$extra --private"; else extra="$extra --no-private"; fi
+          if [ "$DRY_RUN" = "true" ]; then extra="$extra --dry-run"; fi
           case "$QUANT_SOURCE" in
             requant) ;;
             preserve)

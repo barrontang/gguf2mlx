@@ -174,6 +174,15 @@ a GitHub workflow.
   use the source GGUF repository as the destination. Publications to the same
   destination are serialized within the calling GitHub repository.
 
+## One-click publishing via GitHub Actions (free, no HF PRO required)
+
+You can run [publish-mlx.yml](https://github.com/barrontang/gguf2mlx/blob/main/.github/workflows/publish-mlx.yml)
+directly from the GitHub web UI with **zero Hugging Face PRO requirement**:
+
+1. Add a Hugging Face **Write** token as `HF_TOKEN` under **Settings → Secrets and variables → Actions**.
+2. Open **Actions → Convert GGUF and publish MLX → Run workflow**.
+3. Fill in `source_repo`, `gguf_file`, and `destination_repo` (defaults to `quant_source: preserve` on free `ubuntu-latest` runners, `private: true`, and optional `dry_run: true`).
+
 ## One-click Hugging Face Space (`spaces/gguf2mlx-publisher`)
 
 A lightweight Gradio Space lives in `spaces/gguf2mlx-publisher/` for community

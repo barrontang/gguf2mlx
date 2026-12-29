@@ -59,12 +59,14 @@ def test_workflow_declares_the_expected_call_interface():
         "source_revision",
         "destination_repo",
         "private",
+        "dry_run",
         "quantize",
         "quant_source",
         "runner",
         "converter_version",
     }
     assert inputs["quantize"]["default"] is False
+    assert inputs["dry_run"]["default"] is False
     assert inputs["quant_source"]["default"] == "requant"
     assert inputs["private"]["default"] is True
     assert PARSED[True]["workflow_call"]["secrets"]["HF_TOKEN"]["required"] is True
@@ -109,8 +111,21 @@ def test_shell_fails_fast_and_does_not_word_split_caller_text():
 def test_workflow_exposes_preserve_mode_without_requiring_macos_runner():
     publish_step = _step("Download, convert, and publish")
     assert publish_step["env"]["QUANT_SOURCE"] == "${{ inputs.quant_source }}"
+    assert publish_step["env"]["DRY_RUN"] == "${{ inputs.dry_run }}"
     body = publish_step["run"]
     assert "--quant-source preserve" in body
+    assert "--dry-run" in body
     assert 'quant_source=preserve cannot be combined with quantize=true.' in body
     # Preserve mode runs on ubuntu-latest because it is NumPy-only.
     assert JOB["runs-on"] == "${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}"
+
+
+def test_workflow_dispatch_provides_free_one_click_ui_within_github_input_limit():
+    dispatch = PARSED[True]["workflow_dispatch"]["inputs"]
+    # GitHub Actions enforces a maximum of 10 workflow_dispatch inputs.
+    assert len(dispatch) <= 10
+    assert dispatch["quant_source"]["type"] == "choice"
+    assert dispatch["quant_source"]["default"] == "preserve"
+    assert dispatch["quant_source"]["options"] == ["preserve", "requant"]
+    assert dispatch["private"]["default"] is True
+    assert dispatch["dry_run"]["default"] is False
