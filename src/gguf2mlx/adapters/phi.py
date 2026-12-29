@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import numpy as np
 from gguf import GGUFReader
 
-from .base import ModelAdapter, TransformState
+from .base import ModelAdapter, PreservePolicy, TransformState
 from .metadata import (
     alias_metadata_reader,
     get_metadata_float,
@@ -73,6 +73,7 @@ class PhiAdapter(ModelAdapter):
     arch_ids = ("phi3", "phi4")
     hf_model_types: ClassVar[dict[str, str]] = {"phi3": "phi3", "phi4": "phi3"}
     strict_tensors = True
+    preserve = PreservePolicy(supported=True)
 
     def validate_variant(self, reader: GGUFReader, arch: str) -> str | None:
         factors = find_phi3_rope_factor_tensors(reader)

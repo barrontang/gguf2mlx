@@ -77,6 +77,7 @@ class _GemmaBaseAdapter(ModelAdapter):
     """Shared config and norm-centering restoration for Gemma 1/2/3."""
 
     strict_tensors = True
+    preserve = PreservePolicy(supported=True)
 
     def override_config(
         self,

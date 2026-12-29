@@ -149,7 +149,7 @@ def test_audit_fails_when_the_plan_points_at_the_wrong_source(source_gguf, tmp_p
     }
 
 
-@pytest.mark.parametrize("arch", ["gemma", "phi3", "deepseek2"])
+@pytest.mark.parametrize("arch", ["deepseek2", "glm4moe", "stablelm"])
 def test_preserve_fails_closed_for_unsupported_architectures(tmp_path, capsys, arch):
     source = write_llama_gguf(tmp_path / f"{arch}.gguf", arch=arch, seed=5)
     destination = tmp_path / "out"
@@ -419,3 +419,224 @@ def test_preserve_report_matches_the_documented_schema(source_gguf, tmp_path):
     for key in ("name", "source", "qtype", "bits", "group_size", "max_abs_error",
                 "relative_l2", "bit_exact"):
         assert key in entry
+
+
+@pytest.mark.parametrize("arch", ["gemma", "gemma2", "gemma3"])
+def test_preserve_gemma_reuses_codes_and_decenters_norms(tmp_path, arch):
+    """Gemma 1/2/3 preserve affine projections and still de-center 1D norms by -1."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(17)
+    gguf_path = tmp_path / f"{arch}.gguf"
+    writer = GGUFWriter(str(gguf_path), arch)
+    writer.add_name(f"synthetic-{arch}")
+    writer.add_uint32(f"{arch}.vocab_size", vocab)
+    writer.add_uint32(f"{arch}.embedding_length", hidden)
+    writer.add_uint32(f"{arch}.block_count", 1)
+    writer.add_uint32(f"{arch}.attention.head_count", 4)
+    writer.add_uint32(f"{arch}.attention.head_count_kv", 2)
+    writer.add_uint32(f"{arch}.feed_forward_length", inter)
+    writer.add_uint32(f"{arch}.context_length", 128)
+    writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_gate", inter, hidden),
+        ("ffn_up", inter, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+
+    norm_val = np.full((hidden,), 2.5, dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", norm_val)
+    writer.add_tensor("blk.0.ffn_norm.weight", norm_val)
+    if arch in ("gemma2", "gemma3"):
+        writer.add_tensor("blk.0.post_attention_norm.weight", norm_val)
+        writer.add_tensor("blk.0.post_ffw_norm.weight", norm_val)
+    writer.add_tensor("output_norm.weight", norm_val)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    destination = tmp_path / f"{arch}_out"
+    assert _convert(gguf_path, destination, quant_source="preserve") is True
+
+    report = _report(destination)
+    assert report["gates"]["preserve"] == "pass"
+    # Every float tensor in Gemma 1/2/3 is a 1D norm de-centered by -1, so all
+    # float tensors are marked transformed (weight gate is not_run).
+    assert report["gates"]["weight"] in {"pass", "not_run"}
+    assert report["preserve"]["preserved_by_qtype"] == {"Q4_K": 7, "Q8_0": 1}
+    assert report["tensor_layout"]["model.norm.weight"]["layout"] == "transformed"
+
+    shard = next(destination.glob("*.safetensors"))
+    with safe_open(shard, framework="numpy") as handle:
+        norm = handle.get_tensor("model.norm.weight")
+    np.testing.assert_allclose(norm, np.full((hidden,), 1.5, dtype=np.float16), atol=1e-3)
+
+
+@pytest.mark.parametrize("arch", ["phi3", "phi4"])
+def test_preserve_phi_reuses_fused_qkv_and_skips_longrope_factors(tmp_path, arch):
+    """Phi-3/Phi-4 preserve fused QKV + gate_up_proj and skip LongRoPE factor tensors."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(23)
+    gguf_path = tmp_path / f"{arch}.gguf"
+    writer = GGUFWriter(str(gguf_path), arch)
+    writer.add_name(f"synthetic-{arch}")
+    writer.add_uint32(f"{arch}.vocab_size", vocab)
+    writer.add_uint32(f"{arch}.embedding_length", hidden)
+    writer.add_uint32(f"{arch}.block_count", 1)
+    writer.add_uint32(f"{arch}.attention.head_count", 4)
+    writer.add_uint32(f"{arch}.attention.head_count_kv", 4)
+    writer.add_uint32(f"{arch}.feed_forward_length", inter)
+    writer.add_uint32(f"{arch}.context_length", 8192)
+    writer.add_uint32(f"{arch}.rope.scaling.original_context_length", 4096)
+    writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    writer.add_tensor(
+        "output.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_qkv", hidden * 3, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_up", inter * 2, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("blk.0.ffn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    rope_factors = np.full((hidden // 8,), 1.25, dtype=np.float32)
+    writer.add_tensor("rope_factors_long.weight", rope_factors)
+    writer.add_tensor("rope_factors_short.weight", rope_factors)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    destination = tmp_path / f"{arch}_out"
+    assert _convert(gguf_path, destination, quant_source="preserve") is True
+
+    report = _report(destination)
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["preserved_by_qtype"] == {"Q4_K": 4, "Q8_0": 2}
+    skipped = {
+        item["name"]: item["reason"]
+        for item in report["source_tensors_without_output"]
+    }
+    assert skipped == {
+        "rope_factors_long.weight": "reproduced_from_config",
+        "rope_factors_short.weight": "reproduced_from_config",
+    }
+    config = json.loads((destination / "config.json").read_text())
+    assert config["model_type"] == "phi3"
+    assert config["rope_scaling"]["type"] == "longrope"
+    assert config["quantization"]["scheme"] == "gguf_preserve_v1"
+
+
+def test_preserve_phi_fuses_split_qkv_to_float16(tmp_path):
+    """A Phi-3 GGUF with split attn_q/k/v fuses QKV in float16 while preserving other layers."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(29)
+    gguf_path = tmp_path / "phi3_split.gguf"
+    writer = GGUFWriter(str(gguf_path), "phi3")
+    writer.add_name("synthetic-phi3-split")
+    writer.add_uint32("phi3.vocab_size", vocab)
+    writer.add_uint32("phi3.embedding_length", hidden)
+    writer.add_uint32("phi3.block_count", 1)
+    writer.add_uint32("phi3.attention.head_count", 4)
+    writer.add_uint32("phi3.attention.head_count_kv", 4)
+    writer.add_uint32("phi3.feed_forward_length", inter)
+    writer.add_uint32("phi3.context_length", 4096)
+    writer.add_float32("phi3.attention.layer_norm_rms_epsilon", 1e-5)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden, hidden),
+        ("attn_v", hidden, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_up", inter * 2, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("blk.0.ffn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    destination = tmp_path / "phi3_split_out"
+    assert _convert(gguf_path, destination, quant_source="preserve") is True
+
+    report = _report(destination)
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["preserved_by_qtype"] == {"Q4_K": 3, "Q8_0": 1}
+    assert report["preserve"]["kept_float16"]["counts"]["fused_qkv_split_source"] == 3
+    assert (
+        report["tensor_layout"]["model.layers.0.self_attn.qkv_proj.weight"]["layout"]
+        == "transformed"
+    )
+    assert report["source_tensors_without_output"] == []

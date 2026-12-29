@@ -6,22 +6,16 @@ Phase 1: Real weight extraction, safetensors output, architecture detection,
          real tokenizer extraction.
 """
 
-import argparse
 import base64
-import contextlib
 import gc  # noqa: F401
-import hashlib
 import json
 import logging
-import os
 import re
 import shutil
 import sys
 import tempfile
 import warnings
-import zipfile
-from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1399,7 +1393,10 @@ def _source_tensors_without_output(
         if name in produced_sources:
             continue
         lowered = name.lower()
-        if name == "rope_freqs.weight":
+        if name == "rope_freqs.weight" or re.fullmatch(
+            r"(?:blk\.\d+\.)?rope_factors_(?:long|short)(?:\.weight)?",
+            name,
+        ):
             reason = "reproduced_from_config"
         elif re.search(r"(^|\.)(mtp|nextn)\.", lowered):
             reason = "mtp_head_not_consumed"
@@ -1765,6 +1762,8 @@ def extract_and_convert_weights_preserve(
     bits_counts: dict[int, int] = {}
     module_bits: dict[str, int] = {}
     tier_counts = {"exact": 0, "inexact": 0}
+    pending_phi_qkv: dict[str, dict[str, tuple[str, np.ndarray]]] = {}
+    extra_produced_sources: set[str] = set()
 
     with StreamingShardWriter(output_dir, max_shard_bytes) as writer:
         for tensor in tqdm(reader.tensors, desc="  Preserving", unit="tensor"):
@@ -1775,6 +1774,46 @@ def extract_and_convert_weights_preserve(
                 # the table itself makes mlx_lm reject the model outright.
                 print("    Skipping rope_freqs.weight (reproduced from config)")
                 continue
+            if arch in PHI_ARCHES and re.fullmatch(
+                r"(?:blk\.\d+\.)?rope_factors_(?:long|short)(?:\.weight)?",
+                gguf_name,
+            ):
+                continue
+            if arch in PHI_ARCHES:
+                phi_qkv_match = re.fullmatch(
+                    r"blk\.(\d+)\.attn_(q|k|v)\.weight", gguf_name
+                )
+                if phi_qkv_match is not None:
+                    layer_idx, projection = phi_qkv_match.groups()
+                    qtype = tensor.tensor_type
+                    qname = gguf_codes.qtype_name(qtype)
+                    qtype_key = qname or str(getattr(qtype, "name", qtype))
+                    qtype_counts[qtype_key] = qtype_counts.get(qtype_key, 0) + 1
+                    decoded = _decode_tensor_to_array(tensor, dtype, gguf_name)
+                    if decoded is None:
+                        raise RuntimeError(f"Failed to convert tensor {gguf_name}")
+                    kept_float.append({
+                        "source": gguf_name,
+                        "qtype": qtype_key,
+                        "reason": "fused_qkv_split_source",
+                    })
+                    buf = pending_phi_qkv.setdefault(layer_idx, {})
+                    buf[projection] = (gguf_name, decoded)
+                    if all(part in buf for part in ("q", "k", "v")):
+                        fused = np.concatenate(
+                            [buf["q"][1], buf["k"][1], buf["v"][1]], axis=0
+                        )
+                        target_name = f"model.layers.{layer_idx}.self_attn.qkv_proj.weight"
+                        writer.add(target_name, fused)
+                        float_layout[target_name] = {
+                            "source": buf["q"][0],
+                            "layout": "transformed",
+                        }
+                        extra_produced_sources.update(
+                            buf[part][0] for part in ("q", "k", "v")
+                        )
+                        del pending_phi_qkv[layer_idx], fused
+                    continue
             qtype = tensor.tensor_type
             name = _map_tensor_name(gguf_name, arch)
             shape = tuple(int(dim) for dim in reversed(tuple(tensor.shape)))
@@ -1867,6 +1906,8 @@ def extract_and_convert_weights_preserve(
                 ),
             }
             del array, decoded
+        if pending_phi_qkv:
+            raise RuntimeError("Incomplete Phi-3 QKV tensor groups")
         writer.finish()
 
     print(f"\n  ✓ Preserved {len(preserve_plan)} tensor(s) on the affine grid, "
@@ -1934,6 +1975,7 @@ def extract_and_convert_weights_preserve(
 
     produced_sources = {record["source"] for record in float_layout.values()}
     produced_sources.update(record["source"] for record in preserve_plan.values())
+    produced_sources.update(extra_produced_sources)
     report = fidelity.build_report(
         architecture=arch,
         dtype=dtype,
@@ -2767,770 +2809,24 @@ def convert(
             shutil.rmtree(staging_path)
 
 
-def _sha256_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _is_safe_bundle_path(path: str) -> bool:
-    if "\\" in path:
-        return False
-    pure = PurePosixPath(path)
-    if pure.is_absolute():
-        return False
-    if str(pure) != path:
-        return False
-    if any(part in {".", ".."} for part in pure.parts):
-        return False
-    return len(pure.parts) > 0
-
-
-def package_mlx_directory(model_dir: str, output_bundle: str | None = None) -> bool:
-    """Package an MLX model directory into a .mlx bundle with manifest hashes."""
-    model_path = Path(model_dir)
-    if not model_path.exists() or not model_path.is_dir():
-        print(f"❌ MLX model directory not found: {model_dir}")
-        return False
-
-    bundle_path = Path(output_bundle) if output_bundle else model_path.with_suffix(".mlx")
-    if bundle_path.suffix != ".mlx":
-        bundle_path = bundle_path.with_suffix(".mlx")
-
-    if bundle_path.exists():
-        print(f"❌ Output bundle already exists: {bundle_path}")
-        return False
-
-    resolved_model_path = model_path.resolve()
-    files: list[Path] = []
-    for candidate in sorted(model_path.rglob("*")):
-        if candidate.is_symlink():
-            print(f"❌ Refusing to package symlink inside model directory: {candidate}")
-            return False
-        if candidate.is_file():
-            if not candidate.resolve().is_relative_to(resolved_model_path):
-                print(f"❌ File escapes model directory: {candidate}")
-                return False
-            files.append(candidate)
-    if not files:
-        print(f"❌ MLX model directory is empty: {model_path}")
-        return False
-
-    manifest_files: list[dict[str, Any]] = []
-    for file_path in files:
-        rel_path = file_path.relative_to(model_path).as_posix()
-        manifest_files.append(
-            {
-                "path": rel_path,
-                "size": file_path.stat().st_size,
-                "sha256": _sha256_file(file_path),
-            }
-        )
-
-    manifest = {
-        "format": "gguf2mlx.mlx_bundle.v1",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "source_model_dir": model_path.name,
-        "file_count": len(manifest_files),
-        "files": manifest_files,
-    }
-
-    bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{bundle_path.name}.", suffix=".tmp", dir=bundle_path.parent)
-    os.close(fd)
-    tmp_bundle = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for entry in manifest_files:
-                zf.write(model_path / entry["path"], arcname=entry["path"])
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        tmp_bundle.replace(bundle_path)
-    finally:
-        tmp_bundle.unlink(missing_ok=True)
-
-    bundle_sha = _sha256_file(bundle_path)
-    sha_path = bundle_path.with_suffix(bundle_path.suffix + ".sha256")
-    sha_path.write_text(f"{bundle_sha}  {bundle_path.name}\n", encoding="utf-8")
-
-    print(f"✅ Packed MLX bundle: {bundle_path}")
-    print(f"  ✓ Manifest: {manifest['file_count']} files with SHA-256 hashes")
-    print(f"  ✓ Bundle SHA-256: {bundle_sha}")
-    print(f"  ✓ Sidecar hash file: {sha_path}")
-    verified = verify_mlx_bundle(str(bundle_path))
-    if not verified:
-        bundle_path.unlink(missing_ok=True)
-        sha_path.unlink(missing_ok=True)
-        print("❌ Verification failed; removed generated bundle artifacts")
-        return False
-    return True
-
-
-_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
-
-
-def verify_mlx_bundle(bundle_path: str) -> bool:
-    """Verify a .mlx bundle against its embedded manifest and optional sidecar SHA."""
-    path = Path(bundle_path)
-    if not path.exists() or not path.is_file():
-        print(f"❌ Bundle not found: {bundle_path}")
-        return False
-
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            infos = zf.infolist()
-            raw_names = [info.filename for info in infos]
-            names = set(raw_names)
-            if len(raw_names) != len(names):
-                print("❌ Archive contains duplicate member names")
-                return False
-            if "manifest.json" not in names:
-                print("❌ Missing manifest.json in bundle")
-                return False
-
-            manifest_info = zf.getinfo("manifest.json")
-            if manifest_info.file_size > _MAX_MANIFEST_BYTES:
-                print(f"❌ manifest.json exceeds size limit ({manifest_info.file_size} bytes)")
-                return False
-            with zf.open(manifest_info) as mf:
-                manifest_raw = mf.read(_MAX_MANIFEST_BYTES + 1)
-            if len(manifest_raw) > _MAX_MANIFEST_BYTES:
-                print("❌ manifest.json expanded past size limit")
-                return False
-            manifest = json.loads(manifest_raw.decode("utf-8"))
-            if not isinstance(manifest, dict):
-                print("❌ Invalid manifest format: manifest.json must be an object")
-                return False
-            expected_files = manifest.get("files", [])
-            if not isinstance(expected_files, list):
-                print("❌ Invalid manifest format: files must be a list")
-                return False
-
-            manifest_paths = set()
-            for entry in expected_files:
-                if not isinstance(entry, dict):
-                    print("❌ Invalid manifest entry: each file entry must be an object")
-                    return False
-                rel_path = entry.get("path")
-                if not isinstance(rel_path, str):
-                    print("❌ Invalid manifest entry: path must be a string")
-                    return False
-                if not _is_safe_bundle_path(rel_path):
-                    print(f"❌ Invalid manifest entry path: {rel_path}")
-                    return False
-                if rel_path in manifest_paths:
-                    print(f"❌ Duplicate manifest entry path: {rel_path}")
-                    return False
-                manifest_paths.add(rel_path)
-
-            zip_entries = {name for name in names if not name.endswith("/")}
-            if len(zip_entries) != len(names):
-                print("❌ Archive contains directory entries; only files are allowed")
-                return False
-            for name in zip_entries:
-                if name == "manifest.json":
-                    continue
-                if not _is_safe_bundle_path(name):
-                    print(f"❌ Invalid archive member path: {name}")
-                    return False
-
-            allowed_entries = set(manifest_paths)
-            allowed_entries.add("manifest.json")
-            if zip_entries != allowed_entries:
-                missing = sorted(allowed_entries - zip_entries)
-                extra = sorted(zip_entries - allowed_entries)
-                if missing:
-                    print(f"❌ Missing files in bundle: {missing}")
-                if extra:
-                    print(f"❌ Extra files in bundle not in manifest: {extra}")
-                return False
-
-            for entry in expected_files:
-                rel_path = entry.get("path")
-                expected_sha = entry.get("sha256")
-                expected_size = entry.get("size")
-                if not rel_path:
-                    print("❌ Invalid manifest entry: missing path")
-                    return False
-                if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-                    print(f"❌ Invalid manifest entry sha256 for {rel_path}: {expected_sha}")
-                    return False
-                if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
-                    print(f"❌ Invalid manifest entry size for {rel_path}: {expected_size}")
-                    return False
-                hasher = hashlib.sha256()
-                actual_size = 0
-                with zf.open(rel_path) as f:
-                    while True:
-                        chunk = f.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        actual_size += len(chunk)
-                        if actual_size > expected_size:
-                            print(f"❌ Size mismatch for {rel_path}: exceeded expected {expected_size} bytes")
-                            return False
-                        hasher.update(chunk)
-                actual_sha = hasher.hexdigest()
-                if actual_size != expected_size:
-                    print(f"❌ Size mismatch for {rel_path}: expected {expected_size}, got {actual_size}")
-                    return False
-                if actual_sha != expected_sha:
-                    print(f"❌ SHA-256 mismatch for {rel_path}")
-                    print(f"   expected: {expected_sha}")
-                    print(f"   actual:   {actual_sha}")
-                    return False
-    except (OSError, zipfile.BadZipFile, json.JSONDecodeError, TypeError, ValueError) as error:
-        print(f"❌ Bundle verification failed: {error}")
-        return False
-
-    sidecar_path = path.with_suffix(path.suffix + ".sha256")
-    if sidecar_path.exists():
-        try:
-            line = sidecar_path.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError) as error:
-            print(f"❌ Could not read sidecar hash file {sidecar_path}: {error}")
-            return False
-        match = re.fullmatch(r"([0-9a-f]{64})(?:\s{2}.+)?", line)
-        if not match:
-            print(f"❌ Invalid sidecar hash format: {sidecar_path}")
-            return False
-        expected_bundle_sha = match.group(1)
-        actual_bundle_sha = _sha256_file(path)
-        if expected_bundle_sha != actual_bundle_sha:
-            print("❌ Bundle SHA-256 mismatch against sidecar file")
-            print(f"   expected: {expected_bundle_sha}")
-            print(f"   actual:   {actual_bundle_sha}")
-            return False
-
-    print(f"✅ Bundle verification passed: {path}")
-    return True
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
-def _configure_logging(*, verbose: bool = False, quiet: bool = False) -> None:
-    """Send the ``gguf2mlx`` logger to stderr at the requested verbosity.
-
-    Records never go to stdout: ``--json`` writes a single object there, and a
-    log line mixed into it would make the output unparseable.
-    """
-    level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("gguf2mlx: %(levelname)s %(message)s"))
-    _LOG.handlers.clear()
-    _LOG.addHandler(handler)
-    _LOG.setLevel(level)
-    _LOG.propagate = False
-
-
-def _convert_json_summary(output_dir: Path, success: bool) -> dict[str, Any]:
-    """Machine-readable result for ``--json``, read back from the report."""
-    report_path = output_dir / fidelity.REPORT_NAME
-    summary: dict[str, Any] = {
-        "ok": success,
-        "output": str(output_dir),
-        "report": str(report_path) if report_path.is_file() else None,
-    }
-    if not report_path.is_file():
-        return summary
-    try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        summary["error"] = f"unreadable report: {error}"
-        return summary
-    weight = (report.get("fidelity") or {}).get("weight") or {}
-    preserve = report.get("preserve") or {}
-    summary.update(
-        {
-            "schema_version": report.get("schema_version"),
-            "architecture": report.get("architecture"),
-            "dtype": report.get("dtype"),
-            "source": report.get("source"),
-            "gates": {
-                "weight": weight.get("status"),
-                "preserve": preserve.get("gate"),
-            },
-            "weight": {
-                "tensors_compared": weight.get("tensors_compared"),
-                "max_relative_l2": weight.get("max_relative_l2"),
-                "failures": weight.get("failures", []),
-            },
-        }
-    )
-    return summary
-
-
-def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--type", dest="model_type", choices=["auto", "llm", "vlm", "text-encoder"],
-        default="auto",
-        help="Conversion family (default: auto-detect multimodal metadata/tensors)",
-    )
-    parser.add_argument(
-        "--mmproj", help="Companion vision/projector GGUF for split VLM releases",
-    )
-    parser.add_argument(
-        "--hf-model", help="Matching full HF VLM repository or local directory for config/assets",
-    )
-    parser.add_argument(
-        "--hf-fallback-vision",
-        help="Use original vision weights from this matching HF VLM repository/local directory",
-    )
-    parser.add_argument(
-        "--hf-revision", default="main", help="HF source revision; pin a commit for reproducibility",
-    )
-    parser.add_argument(
-        "--offline", action="store_true", help="Use only local/cached HF VLM assets",
-    )
-    parser.add_argument(
-        "--input", "-i", required=True, help="Input GGUF file path"
-    )
-    parser.add_argument(
-        "--output", "-o", help="Output MLX directory"
-    )
-    parser.add_argument(
-        "--dtype",
-        default=None,
-        choices=["float16", "float32", "bfloat16"],
-        help="Output dtype (default: BF16 for text-encoder, FP16 otherwise)",
-    )
-    parser.add_argument(
-        "--max-shard-gb",
-        type=float,
-        help=(
-            "Maximum streamed shard payload in GiB (oversized tensors remain whole; "
-            "defaults: float LLM 4.5 GB, direct-quant/VLM 256 MiB)"
-        ),
-    )
-    parser.add_argument(
-        "--quantize",
-        action="store_true",
-        help="Quantize MLX output (VLM requires --direct-quant; quantizes language projections only)",
-    )
-    parser.add_argument(
-        "--q-bits",
-        type=int,
-        default=4,
-        help="Quantization bit-width for mlx-lm (default: 4)",
-    )
-    parser.add_argument(
-        "--q-group-size",
-        type=int,
-        default=None,
-        choices=sorted(SUPPORTED_MLX_LM_Q_GROUP_SIZES),
-        help=(
-            "Quantization group size for mlx-lm (default: 64; preserve mode is "
-            "always 32 because the GGUF blocks are 32 values wide)"
-        ),
-    )
-    parser.add_argument(
-        "--q-mode",
-        type=str,
-        default="affine",
-        choices=["affine", "mxfp4", "nvfp4", "mxfp8"],
-        help="Quantization mode for mlx-lm (default: affine)",
-    )
-    parser.add_argument(
-        "--direct-quant",
-        action="store_true",
-        help=(
-            "Experimental bounded-memory direct quantization path "
-            "(affine 4-bit, group size 64; VLM keeps vision/projector floating-point)"
-        ),
-    )
-    parser.add_argument(
-        "--quant-source",
-        choices=list(QUANT_SOURCE_CHOICES),
-        default=None,
-        help=(
-            "Where the quantized weights come from: 'requant' (default) decodes the "
-            "GGUF and quantizes from scratch, 'preserve' re-expresses the GGUF "
-            "blocks on MLX's affine grid and only rounds the fp16 scale/bias "
-            f"(supported architectures: {', '.join(sorted(PRESERVE_SOURCE_ARCHES))})"
-        ),
-    )
-    parser.add_argument(
-        "--preserve-fallback",
-        choices=list(gguf_codes.PRESERVE_FALLBACK_CHOICES),
-        default="6bit",
-        help=(
-            "How --quant-source preserve stores tensors whose codes cannot be "
-            "reused (Q6_K: MLX groups are 32 wide, its scale is per 16). '6bit' "
-            "(default) keeps the source width at ~1.7e-2 relative L2, '8bit' "
-            "costs 1.37x the source bytes for ~4e-3, 'float16' is lossless at "
-            "2.4x and is what earlier releases did"
-        ),
-    )
-    parser.add_argument(
-        "--preserve-source-quant",
-        action="store_true",
-        help=(
-            "Deprecated alias for --quant-source preserve. Kept so existing "
-            "Qwen2-VL pipelines keep working."
-        ),
-    )
-    parser.add_argument(
-        "--moe-router-protect",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Keep recognized MoE router tensors at FP16 (default: enabled)",
-    )
-    parser.add_argument(
-        "--mixed-precision",
-        action="store_true",
-        help="Use FP16 attention/router tensors and 4-bit expert MLP tensors (experimental)",
-    )
-    parser.add_argument(
-        "--skip-weights",
-        action="store_true",
-        help="Skip weight extraction (metadata + tokenizer only, for inspection)",
-    )
-    parser.add_argument(
-        "--weight-audit",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Compare every written tensor against an independent decode of the "
-            "source GGUF and fail if they differ (default: enabled; roughly "
-            "doubles conversion time)"
-        ),
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Replace the contents of a non-empty --output directory",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help=(
-            "Print one JSON object (ok, output, report, gates, weight) instead "
-            "of a human summary; diagnostics stay on stderr"
-        ),
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Log DEBUG diagnostics to stderr"
-    )
-    parser.add_argument(
-        "-q", "--quiet", action="store_true", help="Only log warnings and errors to stderr"
-    )
-
-
-def _run_convert_command(args: argparse.Namespace) -> int:
-    _configure_logging(
-        verbose=bool(getattr(args, "verbose", False)),
-        quiet=bool(getattr(args, "quiet", False)),
-    )
-    if args.output is None:
-        args.output = Path(args.input).stem + "-mlx"
-
-    if args.skip_weights:
-        from .vlm import is_vlm
-
-        reader = GGUFReader(args.input)
-        print(f"Architecture: {detect_architecture(reader)}")
-        print(f"Conversion type: {'vlm' if is_vlm(reader) else 'llm'}")
-        print(f"Tensors: {len(reader.tensors)}")
-        print(f"Fields: {len(reader.fields)}")
-        for name in sorted(reader.fields.keys()):
-            print(f"  {name}")
-        return 0
-
-    success = False
-    if getattr(args, "json", False):
-        # ``--json`` promises stdout is one parseable object, but the conversion
-        # reports progress and failures with print(). Send all of that to stderr
-        # for the duration and let the summary below own stdout.
-        with contextlib.redirect_stdout(sys.stderr):
-            success = _convert_with_args(args)
-    else:
-        success = _convert_with_args(args)
-    if getattr(args, "json", False):
-        print(json.dumps(_convert_json_summary(Path(args.output), success), indent=2))
-    return 0 if success else 1
-
-
-def _convert_with_args(args: argparse.Namespace) -> bool:
-    return convert(
-        args.input,
-        args.output,
-        args.dtype,
-        quantize=args.quantize,
-        q_bits=args.q_bits,
-        q_group_size=args.q_group_size,
-        q_mode=args.q_mode,
-        direct_quant=args.direct_quant,
-        moe_router_protect=args.moe_router_protect,
-        mixed_precision=args.mixed_precision,
-        model_type=args.model_type,
-        mmproj=args.mmproj,
-        hf_model=args.hf_model,
-        hf_fallback_vision=args.hf_fallback_vision,
-        hf_revision=args.hf_revision,
-        offline=args.offline,
-        preserve_source_quant=args.preserve_source_quant,
-        max_shard_gb=args.max_shard_gb,
-        weight_audit=args.weight_audit,
-        quant_source=getattr(args, "quant_source", None),
-        preserve_fallback=getattr(args, "preserve_fallback", "6bit"),
-        force=bool(getattr(args, "force", False)),
-    )
-
-
-def _run_verify_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    """Dispatch `verify` across bundle integrity, weight audit, and runtime load."""
-    emit_json = bool(getattr(args, "json", False))
-
-    if args.bundle:
-        ok = verify_mlx_bundle(args.bundle)
-        if emit_json:
-            print(json.dumps({"mode": "bundle", "status": "pass" if ok else "fail"}))
-        return 0 if ok else 1
-
-    if not args.model_dir:
-        parser.error("verify requires --bundle or --model-dir")
-    if args.load and args.weights:
-        parser.error("--load and --weights are separate checks; run them one at a time")
-    if not args.load and not args.weights:
-        parser.error("with --model-dir, pass --load or --weights")
-
-    if args.load:
-        result = fidelity.load_and_run(args.model_dir)
-        if emit_json:
-            print(json.dumps({"mode": "load", **result}))
-        elif result["status"] == "pass":
-            print(
-                f"✅ {args.model_dir} loads and runs "
-                f"(logits {result['logits_shape']}, all finite)"
-            )
-        else:
-            stage = result.get("stage", "import")
-            print(f"❌ Load check failed at {stage}: {result.get('error')}")
-        return 0 if result["status"] == "pass" else 1
-
-    if not args.source:
-        parser.error("--weights needs --source <model.gguf>")
-    try:
-        result = fidelity.verify_weights(args.model_dir, args.source)
-    except (FileNotFoundError, ValueError) as error:
-        print(f"❌ {error}")
-        return 1
-
-    gate = result["gate"]
-    if emit_json:
-        print(json.dumps({
-            "mode": "weights",
-            "status": result["status"],
-            "compared": result["compared"],
-            "skipped": result["skipped"],
-            "gate": gate,
-        }))
-    elif result["status"] == "pass":
-        print(
-            f"✅ weights match the source decode "
-            f"({result['compared']} tensors, max relative L2 "
-            f"{gate['max_relative_l2']:.2e} vs tolerance {gate['tolerance']:.1e})"
-        )
-    else:
-        print(f"❌ weight mismatch in {gate['failure_count']} tensor(s)")
-        for name in gate["failures"]:
-            print(f"  - {name}")
-    return 0 if result["status"] == "pass" else 1
-
-
-def _run_publish_command(args: argparse.Namespace) -> int:
-    from .publish import PublishError, publish
-
-    try:
-        result = publish(
-            args.source,
-            args.gguf,
-            args.dest,
-            source_revision=args.source_revision,
-            private=args.private,
-            quantize=args.quantize,
-            quant_source=args.quant_source,
-            q_bits=args.q_bits,
-            q_group_size=args.q_group_size,
-            q_mode=args.q_mode,
-            dtype=args.dtype,
-            token=args.token or os.environ.get("HF_TOKEN"),
-            work_dir=args.work_dir,
-            keep_work_dir=args.keep_work_dir,
-            dry_run=args.dry_run,
-            verify_load=args.verify_load,
-        )
-    except PublishError as error:
-        print(f"❌ Publish failed: {error}")
-        return 1
-    if getattr(result, "dry_run", False):
-        print(f"✅ Dry run complete for {result.destination} ({len(result.files)} files)")
-    else:
-        print(f"✅ Published {result.destination} ({len(result.files)} files)")
-    if result.commit_url:
-        print(f"   {result.commit_url}")
-    print(
-        f"   converter {result.provenance['gguf2mlx_version']}, "
-        f"{len(result.shards)} source shard(s)"
-    )
-    if getattr(result, "verified_load", False):
-        print("   runtime load check passed (load + finite-logit forward pass)")
-    return 0
-
-
-def main(argv: list[str] | None = None) -> None:
-    argv = list(argv) if argv is not None else sys.argv[1:]
-    command = argv[0] if argv else None
-
-    if command in {"convert", "package", "verify", "publish"}:
-        parser = argparse.ArgumentParser(
-            description=(
-                "gguf2mlx command suite for conversion, packaging, publishing, "
-                "and verification"
-            )
-        )
-        subparsers = parser.add_subparsers(dest="command", required=True)
-
-        convert_parser = subparsers.add_parser("convert", help="Convert GGUF to MLX directory")
-        _add_convert_arguments(convert_parser)
-
-        package_parser = subparsers.add_parser(
-            "package", help="Package an MLX model directory into a .mlx bundle"
-        )
-        package_parser.add_argument(
-            "--model-dir", "-m", required=True, help="Input MLX model directory"
-        )
-        package_parser.add_argument(
-            "--output", "-o", help="Output .mlx bundle path (default: <model-dir>.mlx)"
-        )
-
-        verify_parser = subparsers.add_parser(
-            "verify",
-            help="Verify a .mlx bundle, an artifact's weights, or that it loads",
-        )
-        verify_parser.add_argument("--bundle", "-b", help="Path to .mlx bundle")
-        verify_parser.add_argument(
-            "--model-dir", "-m", help="Converted MLX model directory"
-        )
-        verify_parser.add_argument(
-            "--source", "-s", help="Source GGUF that produced --model-dir"
-        )
-        verify_parser.add_argument(
-            "--load",
-            action="store_true",
-            help="Load with mlx_lm and run one forward pass (requires MLX)",
-        )
-        verify_parser.add_argument(
-            "--weights",
-            action="store_true",
-            help=(
-                "Re-audit stored tensors against --source; needs the "
-                "conversion_report.json written by conversion"
-            ),
-        )
-        verify_parser.add_argument(
-            "--json", action="store_true", help="Emit a JSON result instead of text"
-        )
-
-        publish_parser = subparsers.add_parser(
-            "publish",
-            help="Convert a GGUF hosted on the Hub and publish the MLX model",
-            description=(
-                "Download a GGUF from the Hugging Face Hub, convert it to MLX, "
-                "and upload the result with a provenance record and the source "
-                "license files. Split GGUFs are merged; a partial shard set is "
-                "rejected before anything is downloaded."
-            ),
-        )
-        publish_parser.add_argument(
-            "--source", required=True, help="Hugging Face repo holding the GGUF"
-        )
-        publish_parser.add_argument(
-            "--gguf", required=True, help="GGUF path inside --source (any shard of a split set)"
-        )
-        publish_parser.add_argument(
-            "--dest", required=True, help="Hugging Face repo to create or update"
-        )
-        publish_parser.add_argument(
-            "--source-revision",
-            default="main",
-            help="Source branch, tag, or commit resolved to an immutable SHA",
-        )
-        publish_parser.add_argument(
-            "--private",
-            action=argparse.BooleanOptionalAction,
-            default=True,
-            help="Create a missing destination repository as private (default: private)",
-        )
-        publish_parser.add_argument(
-            "--quantize",
-            action="store_true",
-            help="Emit affine 4-bit weights instead of float16 (requires MLX on macOS)",
-        )
-        publish_parser.add_argument(
-            "--quant-source",
-            choices=QUANT_SOURCE_CHOICES,
-            default="requant",
-            help="Preserve the source GGUF blocks instead of quantizing float16 again",
-        )
-        publish_parser.add_argument("--q-bits", type=int, default=4, choices=[4, 6, 8])
-        publish_parser.add_argument(
-            "--q-group-size", type=int, default=None, choices=[32, 64, 128]
-        )
-        publish_parser.add_argument("--q-mode", default="affine", choices=["affine"])
-        publish_parser.add_argument("--dtype", default="float16", choices=["float16"])
-        publish_parser.add_argument(
-            "--token", default=None, help="Hugging Face token (default: HF_TOKEN)"
-        )
-        publish_parser.add_argument(
-            "--work-dir", default=None, help="Directory for the temporary download/convert tree"
-        )
-        publish_parser.add_argument(
-            "--keep-work-dir",
-            action="store_true",
-            help="Keep the temporary tree after the run (debugging)",
-        )
-        publish_parser.add_argument(
-            "--dry-run",
-            action="store_true",
-            help="Validate, download, convert, and build metadata without writing the destination",
-        )
-        publish_parser.add_argument(
-            "--verify-load",
-            action="store_true",
-            help="Load and run the converted model before creating the destination repo",
-        )
-
-        args = parser.parse_args(argv)
-        if args.command == "convert":
-            exit_code = _run_convert_command(args)
-        elif args.command == "package":
-            exit_code = 0 if package_mlx_directory(args.model_dir, args.output) else 1
-        elif args.command == "publish":
-            exit_code = _run_publish_command(args)
-        else:
-            exit_code = _run_verify_command(args, verify_parser)
-        if exit_code:
-            sys.exit(exit_code)
-        return
-
-    parser = argparse.ArgumentParser(
-        description="GGUF to MLX Converter — Convert GGUF models to MLX safetensors format"
-    )
-    _add_convert_arguments(parser)
-
-    args = parser.parse_args(argv)
-    if _run_convert_command(args):
-        sys.exit(1)
-
+from .bundle import (  # noqa: F401
+    _MAX_MANIFEST_BYTES,
+    _is_safe_bundle_path,
+    _sha256_bytes,
+    _sha256_file,
+    package_mlx_directory,
+    verify_mlx_bundle,
+)
+from .cli import (  # noqa: F401
+    _add_convert_arguments,
+    _configure_logging,
+    _convert_json_summary,
+    _convert_with_args,
+    _run_convert_command,
+    _run_publish_command,
+    _run_verify_command,
+    main,
+)
 
 if __name__ == "__main__":
     main()

@@ -28,7 +28,7 @@ VLM_ARCHITECTURES = {
     "llava", "llava_next", "llava-next", "llava_next_video", "llava_onevision",
     "qwen2vl", "qwen2_vl", "qwen2.5vl", "qwen2_5_vl", "qwen2.5_vl",
     "qwen3vl", "qwen3_vl", "mllama", "minicpmv", "minicpm-v",
-    "internvl", "idefics2", "idefics3", "paligemma", "gemma3",
+    "internvl", "idefics2", "idefics3", "paligemma",
     "qwen2-vl", "qwen2.5-vl", "qwen2_5vl", "llava-next-video",
     "llava-onevision", "llava1.5", "llava_1_5",
     "clip", "pixtral", "mplug_owl",
