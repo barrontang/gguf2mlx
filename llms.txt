@@ -20,10 +20,12 @@ Apple Silicon.
   because their scale granularity does not divide 32 or their codebook is
   non-uniform. iMatrix-guided exports land on those `IQ` types, so they convert
   but do not preserve; the run names the block types and the tensor count
-- Preserve-enabled architectures: llama, qwen2, qwen3, mistral, and every
-  Qwen3.5 alias (`qwen35`, `qwen3_5`, `qwen3.5`, `qwen36`, `qwen38`)
-- Preserve limitation: Qwen3.5 SSM state vectors (`A_log`, `dt_bias`) and the
-  depthwise `conv1d` kernel have no affine matrix form, so they stay float
+- Preserve-enabled architectures: llama, mistral, qwen2, qwen3, qwen2moe,
+  qwen3moe, gemma4, and every Qwen3.5 alias (`qwen35`, `qwen3_5`, `qwen3.5`,
+  `qwen36`, `qwen38`), plus multi-width VLMs
+- Preserve limitation: MoE routers (`moe_router_protected`) and Qwen3.5 SSM
+  state vectors (`A_log`, `dt_bias`) plus the depthwise `conv1d` kernel have no
+  affine matrix form, so they stay float
 - Conversion policy: unsupported architectures fail closed
 - Conversion-enabled architectures (23 canonical): llama, mistral, mixtral, qwen2,
   qwen2moe, qwen3, qwen3moe, qwen35, qwen36, qwen38, deepseek2, deepseek3,

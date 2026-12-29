@@ -203,10 +203,12 @@ exactly 0.
 
 Only block types with no affine re-expression at all (F32 norms, non-matrices,
 unaligned rows) are decoded to float, and the report names the reason. The
-fail-closed rule extends to architectures: only `llama`, `qwen2`, `qwen3`,
-`mistral`, and the Qwen3.5 family (`qwen35` plus the `qwen3_5` / `qwen3.5` /
-`qwen36` / `qwen38` aliases) are supported, and any other architecture raises an
-error naming it rather than silently requantizing.
+fail-closed rule extends to architectures: only `llama`, `mistral`, `qwen2`,
+`qwen3`, `qwen2moe`, `qwen3moe`, `gemma4`, and the Qwen3.5 family (`qwen35`,
+`qwen36`, `qwen38` and their `qwen3_5` / `qwen3.5` / `qwen3_6` / `qwen3.6` /
+`qwen3_8` / `qwen3.8` aliases) are supported (along with multi-width VLMs), and
+any other architecture raises an error naming it rather than silently
+requantizing.
 
 Qwen3.5 is hybrid: only the quantized matrix projections of a linear-attention
 block are preservable. `A_log`, `dt_bias`, `conv1d` and the gated norm have no

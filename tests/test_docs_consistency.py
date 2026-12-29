@@ -20,6 +20,7 @@ import pytest
 
 from gguf2mlx import __version__, publish
 from gguf2mlx import gguf2mlx as core
+from gguf2mlx.adapters import DEFAULT_REGISTRY
 from gguf2mlx.quantize import gguf_codes
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,11 +78,54 @@ def test_every_convertible_architecture_is_named_in_llms_txt():
     )
 
 
+def _section(text: str, heading: str) -> str:
+    """Return the markdown section starting at *heading* up to the next ``## `` heading."""
+    match = re.search(rf"(?m)^{re.escape(heading)}\s*$", text)
+    assert match, f"missing section {heading!r}"
+    rest = text[match.end() :]
+    next_heading = re.search(r"(?m)^##\s+", rest)
+    return rest[: next_heading.start()] if next_heading else rest
+
+
 def test_every_preservable_architecture_is_documented():
-    """`PRESERVE_ARCHES` is a promise; the docs have to say which models it covers."""
-    canonical = {_canonical(arch) for arch in gguf_codes.PRESERVE_ARCHES}
-    missing = _unnamed(_read(LLMS) + _read(QUALITY), canonical)
-    assert not missing, f"preserve mode accepts these but no doc names them: {missing}"
+    """`PRESERVE_ARCHES` is a promise; each doc's preserve section must name them all."""
+    assert gguf_codes.PRESERVE_ARCHES == DEFAULT_REGISTRY.preserve_arches
+    canonical = {_canonical(arch) for arch in DEFAULT_REGISTRY.preserve_arches}
+
+    readme_preserve = _section(_read(README), "## Preserve GGUF quantization")
+    quality_preserve = _section(_read(QUALITY), "## Preserve tier")
+    llms_match = re.search(r"(?m)^- Preserve-enabled architectures:.*(?:\n  .*)*", _read(LLMS))
+    assert llms_match, "llms.txt is missing the 'Preserve-enabled architectures' bullet"
+    llms_preserve = llms_match.group(0)
+
+    for label, section in (
+        ("README.md (Preserve GGUF quantization)", readme_preserve),
+        ("docs/quality-gates.md (Preserve tier)", quality_preserve),
+        ("llms.txt (Preserve-enabled architectures)", llms_preserve),
+    ):
+        missing = _unnamed(section, canonical)
+        assert not missing, f"preserve mode accepts these but {label} omits them: {missing}"
+
+
+def test_vlm_adapters_are_documented_and_not_contradicted():
+    """Every shipped VLM adapter must appear in README, llms.txt, and support-matrix."""
+    required_vlms = (
+        "LLaVA",
+        "LLaVA-NeXT",
+        "Qwen2-VL",
+        "Qwen2.5-VL",
+        "Qwen3-VL",
+        "MiniCPM-V",
+    )
+    for path in (README, LLMS, SUPPORT):
+        text = _read(path)
+        missing = [name for name in required_vlms if name not in text]
+        assert not missing, f"{path.relative_to(ROOT)} omits shipped VLM adapters: {missing}"
+
+    readme_vlm = _section(_read(README), "## Vision-language models")
+    assert not re.search(r"LLaVA-NeXT[^.\n]*not\s+supported", readme_vlm, re.IGNORECASE), (
+        "README.md still claims LLaVA-NeXT is not supported"
+    )
 
 
 def test_weekly_moe_claim_matches_its_workflow_guard():

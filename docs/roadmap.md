@@ -26,11 +26,12 @@ Completed:
 - `--eval-ppl` perplexity guardrail in the benchmark harness (reuses `mlx_lm.perplexity`; reports standard vs `--direct-quant` PPL delta)
 - three-tier fidelity gate (`exact` / `inexact` / lossless), the `verify` command and
   the documented `conversion-report.json` schema
-- `--quant-source preserve|requant` re-expressing GGUF `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`
+- `--quant-source preserve|requant` re-expressing GGUF `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`
   blocks on MLX's affine grid instead of requantizing decoded floats, with a
   per-tensor audit in the conversion report (`requant` remains the default);
-  supported for llama, qwen2, qwen3, mistral and dense Qwen3.5, fail-closed
-  elsewhere
+  supported for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`,
+  `gemma4`, dense Qwen3.5 (`qwen35`/`qwen36`/`qwen38`), and multi-width VLMs,
+  fail-closed elsewhere
 - `gguf2mlx publish`: split-GGUF discovery and merge, bounded-memory streaming,
   provenance record, license copy and pinned converter version, plus `--dry-run`
   and `--verify-load` so a publish can be reviewed before it becomes visible;
@@ -48,6 +49,15 @@ Completed:
   (`DECLARED_COVERAGE_GAPS`), instead of implied by prose
 - deleted `rust/gguf2mlx-rs`: an unbuilt, unpublished pyo3 crate whose behaviour
   the Python path already implemented
+- modular `ModelAdapter` architecture and `DEFAULT_REGISTRY` in
+  `src/gguf2mlx/adapters/` with declarative `MoEContract`,
+  `HybridAttentionContract`, and `PreservePolicy`
+- LLaVA-NeXT (anyres) direct `mmproj` adapter (`src/gguf2mlx/vision_llava.py`),
+  plus distinct Qwen2.5-VL and Qwen3-VL direct vision adapters validated against
+  real `mmproj` exports
+- one-click `workflow_dispatch` UI in `publish-mlx.yml` (defaulting to
+  Linux-native `preserve`) and a Gradio Hugging Face Space publisher in
+  `spaces/gguf2mlx-publisher/`
 
 Remaining areas for contributors:
 
@@ -61,9 +71,8 @@ Remaining areas for contributors:
 - publish peak RSS and output-size comparison results from `benchmarks/benchmark_conversion.py --compare`
 - evaluate GGUF→MLX conversion for high-demand non-text models (e.g. ASR/embedding) where competition is thin (pending verification that such models ship GGUF)
 - publish additional architecture-specific tokenizer normalizer fixtures as upstream formats evolve
-- add LLaVA-NeXT any-resolution/image-newline handling and distinct Qwen2.5/3.x
-  vision adapters, including Qwen3.5's different language backbone, before
-  claiming those families are supported
+- add Qwen3.5-VL and Gemma3-VL vision adapters once upstream `llama.cpp`
+  `mmproj` exports and `mlx-vlm` loaders stabilize
 - expand beyond the named Qwen2-VL-2B diagnostic to larger, diverse image corpora
   and real LLaVA checkpoints; report quality separately from tiny-checkpoint parity
 

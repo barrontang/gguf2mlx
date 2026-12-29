@@ -22,10 +22,10 @@ Qwen2.5-VL, Qwen3-VL, and a dense MiniCPM-V 4.7 1B adapter.
 | Mixtral | `mixtral`, or `llama` with `llama.expert_count > 0` | ✅ both on-disk layouts (requant only; `preserve` refuses it) | ✅ fixture-pinned name and shape conformance against `mlx_lm.models.mixtral`; no pinned real GGUF (smallest public quant is ~18 GB) | ✅ | — | ✅ generic package/verify | ❌ |
 | Qwen | `qwen2`, dense `qwen3` | ✅ | ✅ Qwen2.5-0.5B Q4_0/Q4_K_M/Q8_0 and Qwen3-0.6B Q8_0 in CI | ❌ | — | ✅ generic package/verify | ❌ |
 | Qwen3.5 family | `qwen35`; aliases `qwen3_5`, `qwen3.5`, `qwen36`, `qwen3_6`, `qwen3.6`, `qwen38`, `qwen3_8`, `qwen3.8` | ✅ dense layouts + preserve | ✅ Qwen3.5-0.8B Q4_K_M preserve: local run passes convert → weight gate → preserve gate → `mlx_lm.load` → finite logits (nightly job pending); aliases fixture-tested | ❌ | — | ✅ generic package/verify | ❌ |
-| Qwen MoE | `qwen2moe`, `qwen3moe` | ✅ | ✅ Qwen1.5 and Qwen3-30B-A3B real-GGUF uniform 4-bit smoke tests | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
+| Qwen MoE | `qwen2moe`, `qwen3moe` | ✅ + preserve | ✅ Qwen1.5 and Qwen3-30B-A3B real-GGUF uniform 4-bit smoke tests | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | DeepSeek | `deepseek2`, `deepseek3` | ✅ | ✅ V2 Lite real Q2_K smoke test; V3 runtime unverified | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | GLM | `glm4moe` | ✅ | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
-| Gemma | `gemma`, `gemma2`, `gemma3`, text-only `gemma4` | ✅ | ✅ Gemma-2-2B Q4_K_M/Q8_0 real GGUF in CI (`gemma`, `gemma3`, `gemma4` stay fixture-only) | Gemma4 MoE layout supported | — | ✅ generic package/verify | ❌ |
+| Gemma | `gemma`, `gemma2`, `gemma3`, text-only `gemma4` | ✅ (`gemma4` + preserve) | ✅ Gemma-2-2B Q4_K_M/Q8_0 real GGUF in CI (`gemma`, `gemma3`, `gemma4` stay fixture-only) | Gemma4 MoE layout supported | — | ✅ generic package/verify | ❌ |
 | Phi | `phi3` (Phi-3 and Phi-4; Phi-4 alias) | ✅ Phi-3 4K/LongRoPE and Phi-4 fixtures | ✅ Phi-3-mini Q4_K_M/Q8_0 real GGUF in CI plus synthetic GGUF | ❌ | — | ✅ generic package/verify | ❌ |
 | StableLM | `stablelm` | ✅ | ❌ | ❌ | — | ✅ generic package/verify | ❌ |
 | GLM | `glm-dsa` | ⚠️ experimental | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
