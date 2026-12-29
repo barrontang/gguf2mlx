@@ -980,8 +980,10 @@ def _repack_q4_k(tensor: Any, dtype: str) -> tuple[np.ndarray, np.ndarray, np.nd
         blocks[:, 16:].reshape(-1, 4, 1, 32)
         >> np.array([0, 4], dtype=np.uint8).reshape(1, 1, 2, 1)
     ) & 15
-    codes = codes.reshape(shape[0], shape[1] // 8, 8).astype(np.uint32)
-    packed = np.bitwise_or.reduce(codes << (np.arange(8, dtype=np.uint32) * 4), axis=-1)
+    packed_codes = codes.reshape(shape[0], shape[1] // 8, 8).astype(np.uint32)
+    packed = np.bitwise_or.reduce(
+        packed_codes << (np.arange(8, dtype=np.uint32) * 4), axis=-1
+    )
     return (
         packed, _cast_finite(scales, tensor.name + ".scales", dtype),
         _cast_finite(biases, tensor.name + ".biases", dtype),

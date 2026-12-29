@@ -708,7 +708,6 @@ def q5_k_to_affine(
     low = (qs >> np.array([0, 4], dtype=np.uint8).reshape(1, 1, 2, 1)) & np.uint8(0x0F)
     high = (qh >> np.arange(8, dtype=np.uint8).reshape(1, 8, 1)) & np.uint8(0x01)
     codes = low.reshape(-1, cols) | (high.reshape(-1, cols) << np.uint8(4))
-    codes = codes.reshape(rows, cols // 32, 32)
 
     return MappingResult(
         packed=pack_codes(codes.reshape(rows, cols), 5),
