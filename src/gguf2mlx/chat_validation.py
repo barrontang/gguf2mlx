@@ -39,6 +39,97 @@ CONVERSATION_SHAPES: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
+_CHATML_TEMPLATE = (
+    "{% for message in messages %}"
+    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+)
+
+_LLAMA3_TEMPLATE = (
+    "{{ bos_token }}"
+    "{% for message in messages %}"
+    "<|start_header_id|>{{ message['role'] }}<|end_header_id|>\n\n"
+    "{{ message['content'] }}<|eot_id|>"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}"
+)
+
+_MISTRAL_TEMPLATE = (
+    "{{ bos_token }}"
+    "{% for message in messages %}"
+    "{% if message['role'] == 'user' %}[INST] {{ message['content'] }} [/INST]"
+    "{% elif message['role'] == 'system' %}[INST] {{ message['content'] }}\n\n [/INST]"
+    "{% else %}{{ message['content'] }}{{ eos_token }}{% endif %}"
+    "{% endfor %}"
+)
+
+_GEMMA_TEMPLATE = (
+    "{{ bos_token }}"
+    "{% for message in messages %}"
+    "{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
+    "<start_of_turn>{{ role }}\n{{ message['content'] }}<end_of_turn>\n"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}"
+)
+
+_PHI3_TEMPLATE = (
+    "{% for message in messages %}"
+    "<|{{ message['role'] }}|>\n{{ message['content'] }}<|end|>\n"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
+)
+
+_DEEPSEEK_TEMPLATE = (
+    "{{ bos_token }}"
+    "{% for message in messages %}"
+    "{% if message['role'] == 'system' %}{{ message['content'] }}\n\n"
+    "{% elif message['role'] == 'user' %}User: {{ message['content'] }}\n\n"
+    "{% elif message['role'] == 'assistant' %}Assistant: {{ message['content'] }}{{ eos_token }}"
+    "{% else %}{{ message['role'] }}: {{ message['content'] }}\n\n{% endif %}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}Assistant:{% endif %}"
+)
+
+#: Canonical fallback Jinja chat templates keyed by normalized architecture ID.
+#: Used when a GGUF omits ``tokenizer.chat_template`` or ships a broken one and
+#: the caller explicitly opts into a canonical family fallback.
+CANONICAL_CHAT_TEMPLATES: dict[str, str] = {
+    "llama": _LLAMA3_TEMPLATE,
+    "mistral": _MISTRAL_TEMPLATE,
+    "mixtral": _MISTRAL_TEMPLATE,
+    "qwen2": _CHATML_TEMPLATE,
+    "qwen3": _CHATML_TEMPLATE,
+    "qwen2moe": _CHATML_TEMPLATE,
+    "qwen3moe": _CHATML_TEMPLATE,
+    "qwen35": _CHATML_TEMPLATE,
+    "gemma": _GEMMA_TEMPLATE,
+    "gemma2": _GEMMA_TEMPLATE,
+    "gemma3": _GEMMA_TEMPLATE,
+    "gemma4": _GEMMA_TEMPLATE,
+    "phi3": _PHI3_TEMPLATE,
+    "phi4": _PHI3_TEMPLATE,
+    "deepseek2": _DEEPSEEK_TEMPLATE,
+    "deepseek3": _DEEPSEEK_TEMPLATE,
+}
+
+_TEMPLATE_ARCH_ALIASES: dict[str, str] = {
+    "qwen3_5": "qwen35",
+    "qwen3.5": "qwen35",
+    "qwen36": "qwen35",
+    "qwen3_6": "qwen35",
+    "qwen3.6": "qwen35",
+    "qwen38": "qwen35",
+    "qwen3_8": "qwen35",
+    "qwen3.8": "qwen35",
+}
+
+
+def get_canonical_chat_template(arch: str) -> str | None:
+    """Return a validated canonical Jinja chat template for *arch*, or ``None``."""
+    normalized = _TEMPLATE_ARCH_ALIASES.get(arch.lower(), arch.lower())
+    return CANONICAL_CHAT_TEMPLATES.get(normalized)
+
 
 def validate_chat_template(
     template_source: str, expected_markers: list[str] | None = None

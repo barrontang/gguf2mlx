@@ -177,6 +177,17 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--non-affine-fallback",
+        choices=list(gguf_codes.NON_AFFINE_FALLBACK_CHOICES),
+        default="float16",
+        help=(
+            "How --quant-source preserve handles non-affine block types "
+            "(IQ*, Q2_K, Q3_K, TQ*, MXFP4). 'float16' (default) keeps strict "
+            "preserve semantics; '4bit' or '8bit' refits decoded tensors onto "
+            "MLX's 32-value affine grid in pure NumPy (tracked as inexact)"
+        ),
+    )
+    parser.add_argument(
         "--preserve-source-quant",
         action="store_true",
         help=(
@@ -292,6 +303,7 @@ def _convert_with_args(args: argparse.Namespace) -> bool:
         weight_audit=args.weight_audit,
         quant_source=getattr(args, "quant_source", None),
         preserve_fallback=getattr(args, "preserve_fallback", "6bit"),
+        non_affine_fallback=getattr(args, "non_affine_fallback", "float16"),
         force=bool(getattr(args, "force", False)),
     )
 

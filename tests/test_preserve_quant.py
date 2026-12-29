@@ -640,3 +640,119 @@ def test_preserve_phi_fuses_split_qkv_to_float16(tmp_path):
         == "transformed"
     )
     assert report["source_tensors_without_output"] == []
+
+
+def test_non_affine_fallback_refits_q2k_tensors_in_pure_numpy(tmp_path, capsys):
+    """Opt-in --non-affine-fallback 4bit/8bit refits non-affine GGUFs (e.g. Q2_K/IQ*) on Linux."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(41)
+    gguf_path = tmp_path / "llama_q2k.gguf"
+    writer = GGUFWriter(str(gguf_path), "llama")
+    writer.add_name("synthetic-llama-q2k")
+    writer.add_uint32("llama.vocab_size", vocab)
+    writer.add_uint32("llama.embedding_length", hidden)
+    writer.add_uint32("llama.block_count", 1)
+    writer.add_uint32("llama.attention.head_count", 4)
+    writer.add_uint32("llama.attention.head_count_kv", 2)
+    writer.add_uint32("llama.feed_forward_length", inter)
+    writer.add_uint32("llama.context_length", 128)
+    writer.add_float32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    def _random_q2_k(rows: int, cols: int) -> np.ndarray:
+        blocks = rows * (cols // 256)
+        raw = np.zeros((blocks, 84), dtype=np.uint8)
+        raw[:, :16] = rng.integers(1, 255, size=(blocks, 16), dtype=np.uint8)
+        raw[:, 16:80] = rng.integers(0, 256, size=(blocks, 64), dtype=np.uint8)
+        raw[:, 80:82] = np.array([0.01], dtype=np.float16).view(np.uint8)
+        raw[:, 82:84] = np.array([0.005], dtype=np.float16).view(np.uint8)
+        return raw.reshape(rows, (cols // 256) * 84)
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_gate", inter, hidden),
+        ("ffn_up", inter, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            _random_q2_k(rows, cols),
+            raw_dtype=GGMLQuantizationType.Q2_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("blk.0.ffn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    # Default (strict float16 fallback) refuses because Q2_K dominates the bytes.
+    assert _convert(gguf_path, tmp_path / "strict_out", quant_source="preserve") is False
+    assert "--non-affine-fallback 4bit" in capsys.readouterr().out
+
+    # Invalid fallback is rejected cleanly.
+    assert (
+        _convert(
+            gguf_path,
+            tmp_path / "bad_out",
+            quant_source="preserve",
+            non_affine_fallback="3bit",
+        )
+        is False
+    )
+    assert "--non-affine-fallback" in capsys.readouterr().out
+
+    # Opt-in 4bit refit succeeds on Linux/pure-NumPy and gates honestly under `inexact`.
+    out_4bit = tmp_path / "refit_4bit"
+    assert (
+        _convert(
+            gguf_path,
+            out_4bit,
+            quant_source="preserve",
+            non_affine_fallback="4bit",
+        )
+        is True
+    )
+    report_4 = _report(out_4bit)
+    assert report_4["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report_4["preserve"]["preserved_by_qtype"] == {"Q2_K": 7, "Q8_0": 1}
+    assert report_4["preserve"]["preserved_by_bits"] == {"4": 7, "8": 1}
+    assert report_4["preserve"]["tiers"]["exact"]["tensors_compared"] == 1
+    assert report_4["preserve"]["tiers"]["inexact"]["tensors_compared"] == 7
+
+    # Opt-in 8bit refit achieves lower error under the 8-bit tolerance ceiling.
+    out_8bit = tmp_path / "refit_8bit"
+    assert (
+        _convert(
+            gguf_path,
+            out_8bit,
+            quant_source="preserve",
+            non_affine_fallback="8bit",
+        )
+        is True
+    )
+    report_8 = _report(out_8bit)
+    assert report_8["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report_8["preserve"]["preserved_by_bits"] == {"8": 8}
+    assert (
+        report_8["preserve"]["tiers"]["inexact"]["max_relative_l2"]
+        < report_4["preserve"]["tiers"]["inexact"]["max_relative_l2"]
+    )

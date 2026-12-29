@@ -178,6 +178,7 @@ PRESERVE_TOLERANCE = 1.0e-3
 #: source bit width instead. Keyed by the fallback the caller asked for.
 #: Measured on Llama-3.2-1B: 1.7e-2 at 6 bits, 4.4e-3 at 8 bits.
 PRESERVE_INEXACT_TOLERANCE = {
+    "4bit": 7.5e-2,
     "6bit": 2.5e-2,
     "8bit": 8.0e-3,
 }
@@ -189,6 +190,12 @@ INEVITABLY_INEXACT = frozenset({"Q6_K"})
 
 #: How a tensor whose codes cannot be reused verbatim is stored.
 PRESERVE_FALLBACK_CHOICES = ("6bit", "8bit", "float16")
+
+#: Opt-in handling for non-affine block formats (``IQ*``, ``Q2_K``, ``Q3_K``,
+#: ``TQ*``, ``MXFP4``) in preserve mode. ``float16`` keeps the strict default;
+#: ``4bit`` and ``8bit`` re-fit decoded tensors onto MLX's 32-value affine grid
+#: in pure NumPy so Linux / HF Space runs can still emit compact MLX artifacts.
+NON_AFFINE_FALLBACK_CHOICES = ("float16", "4bit", "8bit")
 
 #: Values processed per chunk. Keeps the transient float32 arrays bounded for
 #: embedding tables, where one ``Q6_K`` tensor holds a quarter of a billion

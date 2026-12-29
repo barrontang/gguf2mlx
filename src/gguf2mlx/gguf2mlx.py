@@ -458,13 +458,19 @@ def _map_tensor_name(gguf_name: str, arch: str) -> str:
 _GLM_DSA_TEMPLATE_PATH = Path(__file__).parent / "data" / "glm_dsa_chat_template.jinja"
 
 
-def _get_chat_template(reader: GGUFReader, arch: str) -> str | None:
-    """Return a chat template: GGUF metadata first, then a canonical GLM fallback."""
+def _get_chat_template(
+    reader: GGUFReader, arch: str, *, use_fallback: bool = False
+) -> str | None:
+    """Return a chat template: GGUF metadata first, then canonical fallback."""
     tmpl = get_metadata_str(reader, "tokenizer.chat_template")
     if tmpl:
         return tmpl
     if arch in ("glm-dsa", "chatglm") and _GLM_DSA_TEMPLATE_PATH.exists():
         return _GLM_DSA_TEMPLATE_PATH.read_text(encoding="utf-8")
+    if use_fallback:
+        from .chat_validation import get_canonical_chat_template
+
+        return get_canonical_chat_template(arch)
     return None
 
 
@@ -1327,6 +1333,7 @@ def _check_preserve_viability(
     *,
     allow_stacked_3d: bool = False,
     adapter: Any = None,
+    non_affine_fallback: str = "float16",
 ) -> None:
     """Refuse a preserve run that cannot deliver what the mode promises.
 
@@ -1361,7 +1368,7 @@ def _check_preserve_viability(
         if type_name in floats:
             continue
         shape = tuple(int(dim) for dim in reversed(tuple(tensor.shape)))
-        if _preserve_skip_reason(
+        skip_reason = _preserve_skip_reason(
             shape,
             qtype,
             allow_stacked_3d=allow_stacked_3d,
@@ -1371,7 +1378,16 @@ def _check_preserve_viability(
             hybrid_float_only=(
                 adapter is not None and adapter.is_hybrid_float_only(str(tensor.name))
             ),
-        ) is None:
+        )
+        can_refit_non_affine = (
+            non_affine_fallback in ("4bit", "8bit")
+            and skip_reason in gguf_codes.NON_AFFINE_QTYPES.values()
+            and (len(shape) == 2 or (allow_stacked_3d and len(shape) == 3))
+            and shape[-1] % gguf_codes.AFFINE_GROUP_SIZE == 0
+            and not (allow_stacked_3d and classify_tensor(str(tensor.name)) == "router")
+            and not (adapter is not None and adapter.is_hybrid_float_only(str(tensor.name)))
+        )
+        if skip_reason is None or can_refit_non_affine:
             preservable += int(tensor.n_bytes)
         else:
             unexpressible[type_name] = unexpressible.get(type_name, 0) + int(tensor.n_bytes)
@@ -1390,7 +1406,9 @@ def _check_preserve_viability(
         f"preserve would keep only {share:.1%} of this source's quantized bytes: "
         f"{listed} have no affine re-expression, so every one of them would be "
         "stored as float and the artifact would be far larger than the GGUF. "
-        "Use `--quantize --direct-quant` for a uniform 4-bit artifact instead, "
+        "Pass `--non-affine-fallback 4bit` (or `8bit`) to refit non-affine "
+        "tensors onto MLX's affine grid in pure NumPy, use "
+        "`--quantize --direct-quant` for a uniform 4-bit artifact, "
         "or convert without `--quant-source preserve`. "
         "See docs/quality-gates.md for the reserved formats."
     )
@@ -1407,6 +1425,7 @@ def extract_and_convert_weights_preserve(
     max_shard_bytes: int | None = None,
     audit: bool = True,
     fallback: str = "6bit",
+    non_affine_fallback: str = "float16",
 ) -> dict[str, Any]:
     """Write MLX weights that reuse the GGUF source's quantization codes.
 
@@ -1433,6 +1452,11 @@ def extract_and_convert_weights_preserve(
             f"unsupported preserve fallback {fallback!r}; "
             f"choose from {gguf_codes.PRESERVE_FALLBACK_CHOICES}"
         )
+    if non_affine_fallback not in gguf_codes.NON_AFFINE_FALLBACK_CHOICES:
+        raise RuntimeError(
+            f"unsupported non-affine fallback {non_affine_fallback!r}; "
+            f"choose from {gguf_codes.NON_AFFINE_FALLBACK_CHOICES}"
+        )
     if max_shard_bytes is None:
         max_shard_bytes = PRESERVE_DEFAULT_MAX_SHARD_BYTES
 
@@ -1440,7 +1464,12 @@ def extract_and_convert_weights_preserve(
     allow_stacked_3d = bool(
         adapter is not None and adapter.moe is not None and adapter.moe.stacked_experts
     )
-    _check_preserve_viability(reader, allow_stacked_3d=allow_stacked_3d, adapter=adapter)
+    _check_preserve_viability(
+        reader,
+        allow_stacked_3d=allow_stacked_3d,
+        adapter=adapter,
+        non_affine_fallback=non_affine_fallback,
+    )
 
     float_layout: dict[str, dict[str, str]] = {}
     preserve_plan: dict[str, dict[str, Any]] = {}
@@ -1594,6 +1623,22 @@ def extract_and_convert_weights_preserve(
                             del exact_values
                     else:
                         skip = "sub_block_scales_disagree"
+            elif (
+                non_affine_fallback in ("4bit", "8bit")
+                and skip in gguf_codes.NON_AFFINE_QTYPES.values()
+                and (len(shape) == 2 or (allow_stacked_3d and len(shape) == 3))
+                and shape[-1] % gguf_codes.AFFINE_GROUP_SIZE == 0
+                and not is_router
+                and not is_hybrid_float
+            ):
+                refit_bits = 4 if non_affine_fallback == "4bit" else 8
+                decoded_values = _decode_tensor_to_array(tensor, "float32", gguf_name)
+                if decoded_values is None:
+                    raise RuntimeError(f"Failed to decode non-affine tensor {gguf_name}")
+                mapped = gguf_codes.refit_tensor_to_affine(decoded_values, refit_bits)
+                del decoded_values
+                tier = "inexact"
+                skip = None
             if skip is not None:
                 kept_float.append({
                     "source": gguf_name,
@@ -1616,7 +1661,7 @@ def extract_and_convert_weights_preserve(
                     "source": gguf_name,
                     # Always the *source* block type, so `preserved_by_qtype`
                     # answers "what came in"; `bits` says what went out.
-                    "qtype": str(qname or mapped.qtype),
+                    "qtype": str(qname or qtype_key),
                     "bits": int(mapped.bits),
                     "group_size": int(mapped.group_size),
                     "shape": [int(dim) for dim in shape],
@@ -1704,7 +1749,11 @@ def extract_and_convert_weights_preserve(
         }
     if audit and preserve_plan:
         preserve_audit = fidelity.audit_preserved(
-            output_dir, reader, preserve_plan, fallback=fallback
+            output_dir,
+            reader,
+            preserve_plan,
+            fallback=fallback,
+            non_affine_fallback=non_affine_fallback,
         )
     else:
         preserve_audit = {
@@ -1806,11 +1855,19 @@ def _convert_preserved(
     max_shard_bytes: int | None = None,
     weight_audit: bool = True,
     fallback: str = "6bit",
+    non_affine_fallback: str = "float16",
 ) -> bool:
     """Convert a GGUF to MLX without requantizing, reusing its codes."""
     if fallback not in gguf_codes.PRESERVE_FALLBACK_CHOICES:
         supported = ", ".join(gguf_codes.PRESERVE_FALLBACK_CHOICES)
         print(f"❌ Unsupported --preserve-fallback {fallback}; choose from {supported}")
+        return False
+    if non_affine_fallback not in gguf_codes.NON_AFFINE_FALLBACK_CHOICES:
+        supported = ", ".join(gguf_codes.NON_AFFINE_FALLBACK_CHOICES)
+        print(
+            f"❌ Unsupported --non-affine-fallback {non_affine_fallback}; "
+            f"choose from {supported}"
+        )
         return False
     gguf_file = Path(gguf_path)
     if not gguf_file.exists():
@@ -1864,6 +1921,7 @@ def _convert_preserved(
             max_shard_bytes=max_shard_bytes,
             audit=weight_audit,
             fallback=fallback,
+            non_affine_fallback=non_affine_fallback,
         )
     except Exception as error:  # noqa: BLE001
         print(f"❌ Preserve conversion failed: {error}")
@@ -2259,6 +2317,7 @@ def convert(
     weight_audit: bool = True,
     quant_source: str | None = None,
     preserve_fallback: str = "6bit",
+    non_affine_fallback: str = "float16",
     force: bool = False,
 ) -> bool:
     """Convert into a staging directory so failed runs never leave partial output."""
@@ -2286,6 +2345,15 @@ def convert(
         return False
     if preserve_fallback != "6bit" and quant_source != "preserve":
         print("ℹ --preserve-fallback only applies to --quant-source preserve; ignoring it")
+    if non_affine_fallback not in gguf_codes.NON_AFFINE_FALLBACK_CHOICES:
+        supported = ", ".join(gguf_codes.NON_AFFINE_FALLBACK_CHOICES)
+        print(
+            f"❌ Unsupported --non-affine-fallback {non_affine_fallback}; "
+            f"choose from {supported}"
+        )
+        return False
+    if non_affine_fallback != "float16" and quant_source != "preserve":
+        print("ℹ --non-affine-fallback only applies to --quant-source preserve; ignoring it")
     # ``None`` means "let the code path pick": preserve is pinned to 32 (the GGUF
     # block width), everything else keeps the historical mlx-lm default of 64.
     if q_group_size is not None and quantize and (
@@ -2487,6 +2555,7 @@ def convert(
                     **shard_options,
                     weight_audit=weight_audit,
                     fallback=preserve_fallback,
+                    non_affine_fallback=non_affine_fallback,
                 )
             except Exception as error:  # noqa: BLE001
                 print(f"❌ Preserve conversion failed: {error}")

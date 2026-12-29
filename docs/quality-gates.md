@@ -174,11 +174,16 @@ falling through to a generic label:
 **This is the practical answer for iMatrix.** An importance-matrix-guided
 quantization is a *recipe*, not a layout: it selects which tensors get which
 `IQ` type. Those `IQ` types are what a conversion sees, and none of them is
-affine, so an iMatrix model **converts but does not preserve**. The conversion
-still succeeds — the tensors are written as float — and the run prints how many
-tensors were affected and which block types caused it, so the size ratio is not
-mistaken for a mapping bug. A `qtype_name` of `None` for an *unknown* type is
-reported differently (`Q9_FAKE_has_no_affine_reexpression`), so a genuinely new
+affine, so an iMatrix model **converts but does not preserve** by default. When
+a caller still wants a compact pure-NumPy MLX artifact on Linux or the HF Space,
+`--non-affine-fallback 4bit` (or `8bit`) explicitly opts into re-fitting those
+decoded non-affine tensors onto MLX's 32-value affine grid and gates them under
+the `inexact` tier (`7.5e-2` at 4-bit, `8.0e-3` at 8-bit). Under the default
+`--non-affine-fallback float16`, the conversion keeps strict preserve semantics:
+any remaining non-affine tensors are written as float and the run prints how
+many tensors were affected and which block types caused it, so the size ratio is
+not mistaken for a mapping bug. A `qtype_name` of `None` for an *unknown* type
+is reported differently (`Q9_FAKE_has_no_affine_reexpression`), so a genuinely new
 format is never disguised as a known rejection.
 
 Per-tensor relative L2 against `gguf.quants.dequantize`:

@@ -390,6 +390,7 @@ def audit_preserved(
     *,
     tolerance: float = PRESERVE_TOLERANCE,
     fallback: str = "6bit",
+    non_affine_fallback: str = "float16",
 ) -> dict[str, Any]:
     """Compare re-expressed affine tensors against the GGUF blocks they came from.
 
@@ -493,7 +494,12 @@ def audit_preserved(
         # tensor could actually land in it.
         ceiling = tolerance
         if tier != "exact" and planned:
-            ceiling = _tier_tolerance(tier, fallback)
+            candidates: list[float] = []
+            if fallback != "float16":
+                candidates.append(_tier_tolerance(tier, fallback))
+            if non_affine_fallback != "float16":
+                candidates.append(_tier_tolerance(tier, non_affine_fallback))
+            ceiling = max(candidates) if candidates else _tier_tolerance(tier, fallback)
         tiers[tier] = evaluate_preserve_gate(
             subset,
             _aggregate(tier_error.get(tier, 0.0), tier_reference.get(tier, 0.0)),

@@ -58,16 +58,19 @@ Completed:
 - one-click `workflow_dispatch` UI in `publish-mlx.yml` (defaulting to
   Linux-native `preserve`) and a Gradio Hugging Face Space publisher in
   `spaces/gguf2mlx-publisher/`
+- opt-in pure-NumPy non-affine refit fallback (`--non-affine-fallback 4bit|8bit`)
+  for `IQ*`/`Q2_K`/`Q3_K` GGUFs on Linux and CI, gated under the `inexact` tier
+- canonical chat-template fallback table (`CANONICAL_CHAT_TEMPLATES` in
+  `src/gguf2mlx/chat_validation.py`) validated across all five conversation shapes
 
 Remaining areas for contributors:
 
 - publish fixed-corpus perplexity numbers from `--eval-ppl` (standard vs `--direct-quant` vs `mlx_lm.convert`) so users can judge round-trip accuracy loss
 - verify `gguf2mlx-mixed-v1` with a named JANG runtime; until then the format remains experimental
-- extend the pinned load matrix beyond its five architectures (llama, qwen2, qwen3,
-  gemma2, phi3): the gap is no longer silent — `DECLARED_COVERAGE_GAPS` lists every
+- extend the pinned load matrix beyond its six architectures (llama, qwen2, qwen3,
+  qwen35, gemma2, phi3): the gap is no longer silent — `DECLARED_COVERAGE_GAPS` lists every
   convertible architecture without a case and a test keeps that list exact — but
   each entry still needs a pinned GGUF and a real `mlx_lm` load
-- canonical chat-template fallback table for known model families when GGUF-embedded Jinja templates are missing or broken
 - publish peak RSS and output-size comparison results from `benchmarks/benchmark_conversion.py --compare`
 - evaluate GGUF→MLX conversion for high-demand non-text models (e.g. ASR/embedding) where competition is thin (pending verification that such models ship GGUF)
 - publish additional architecture-specific tokenizer normalizer fixtures as upstream formats evolve
