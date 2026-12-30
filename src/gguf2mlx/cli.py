@@ -222,6 +222,14 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--fallback-chat-template",
+        action="store_true",
+        help=(
+            "Use a validated canonical family Jinja chat template when the GGUF "
+            "omits tokenizer.chat_template"
+        ),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Replace the contents of a non-empty --output directory",
@@ -304,6 +312,7 @@ def _convert_with_args(args: argparse.Namespace) -> bool:
         quant_source=getattr(args, "quant_source", None),
         preserve_fallback=getattr(args, "preserve_fallback", "6bit"),
         non_affine_fallback=getattr(args, "non_affine_fallback", "float16"),
+        fallback_chat_template=bool(getattr(args, "fallback_chat_template", False)),
         force=bool(getattr(args, "force", False)),
     )
 
@@ -387,6 +396,7 @@ def _run_publish_command(args: argparse.Namespace) -> int:
             private=args.private,
             quantize=args.quantize,
             quant_source=args.quant_source,
+            non_affine_fallback=getattr(args, "non_affine_fallback", "float16"),
             q_bits=args.q_bits,
             q_group_size=args.q_group_size,
             q_mode=args.q_mode,
@@ -511,6 +521,15 @@ def main(argv: list[str] | None = None) -> None:
             choices=core.QUANT_SOURCE_CHOICES,
             default="requant",
             help="Preserve the source GGUF blocks instead of quantizing float16 again",
+        )
+        publish_parser.add_argument(
+            "--non-affine-fallback",
+            choices=list(gguf_codes.NON_AFFINE_FALLBACK_CHOICES),
+            default="float16",
+            help=(
+                "Handling for non-affine GGUF blocks (IQ*, Q2_K, Q3_K) in preserve "
+                "mode: float16 (strict default), or 4bit/8bit pure-NumPy affine refit"
+            ),
         )
         publish_parser.add_argument("--q-bits", type=int, default=4, choices=[4, 6, 8])
         publish_parser.add_argument(

@@ -513,3 +513,83 @@ def test_vlm_preserve_supports_mixed_affine_widths(tmp_path: Path) -> None:
         == "sub_block_scales_disagree"
     )
     assert config["quantization"]["language_model.model.layers.0.mlp.down_proj"] is False
+
+
+def test_olmo2_adapter_converts_fp16_and_preserve(tmp_path: Path) -> None:
+    """OLMo 2 maps post-norms and QK RMSNorms cleanly in both FP16 and preserve modes."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    adapter = DEFAULT_REGISTRY.require("olmo2")
+    assert adapter.hf_model_type("olmo2") == "olmo2"
+    assert adapter.preserve.supported is True
+    assert adapter.strict_tensors is True
+    with pytest.raises(ValueError, match="Unsupported olmo2 tensor"):
+        adapter.map_tensor_name_checked("blk.0.mystery.weight", "olmo2")
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(53)
+    gguf_path = tmp_path / "olmo2.gguf"
+    writer = GGUFWriter(str(gguf_path), "olmo2")
+    writer.add_name("synthetic-olmo2")
+    writer.add_uint32("olmo2.vocab_size", vocab)
+    writer.add_uint32("olmo2.embedding_length", hidden)
+    writer.add_uint32("olmo2.block_count", 1)
+    writer.add_uint32("olmo2.attention.head_count", 4)
+    writer.add_uint32("olmo2.attention.head_count_kv", 2)
+    writer.add_uint32("olmo2.feed_forward_length", inter)
+    writer.add_uint32("olmo2.context_length", 128)
+    writer.add_float32("olmo2.attention.layer_norm_rms_epsilon", 1e-6)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_gate", inter, hidden),
+        ("ffn_up", inter, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_q_norm.weight", ones)
+    writer.add_tensor("blk.0.attn_k_norm.weight", np.ones((hidden // 2,), dtype=np.float32))
+    writer.add_tensor("blk.0.post_attention_norm.weight", ones)
+    writer.add_tensor("blk.0.post_ffw_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    fp_dir = tmp_path / "olmo2_fp16"
+    assert core.convert(str(gguf_path), str(fp_dir)) is True
+    fp_report = json.loads((fp_dir / "conversion_report.json").read_text())
+    assert fp_report["gates"]["weight"] == "pass"
+    assert fp_report["source_tensors_without_output"] == []
+    fp_cfg = json.loads((fp_dir / "config.json").read_text())
+    assert fp_cfg["model_type"] == "olmo2"
+    assert fp_cfg["architectures"] == ["Olmo2ForCausalLM"]
+
+    preserve_dir = tmp_path / "olmo2_preserved"
+    assert core.convert(str(gguf_path), str(preserve_dir), quant_source="preserve") is True
+    p_report = json.loads((preserve_dir / "conversion_report.json").read_text())
+    assert p_report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert p_report["preserve"]["preserved_by_qtype"] == {"Q4_K": 7, "Q8_0": 1}
+    assert "model.layers.0.post_attention_layernorm.weight" in p_report["tensor_layout"]
+    assert "model.layers.0.self_attn.q_norm.weight" in p_report["tensor_layout"]

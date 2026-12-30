@@ -35,6 +35,14 @@ on:
         options:
           - preserve
           - requant
+      non_affine_fallback:
+        description: Non-affine GGUF blocks (IQ*, Q2_K, Q3_K) in preserve mode
+        default: float16
+        type: choice
+        options:
+          - float16
+          - 4bit
+          - 8bit
       private:
         description: Create new destination repository as private
         default: true
@@ -47,10 +55,6 @@ on:
         description: Opt in to lossy affine 4-bit direct quantization (requires macOS runner)
         default: false
         type: boolean
-      runner:
-        description: macOS Apple Silicon runner used only when quantize is true
-        default: macos-15
-        type: string
       converter_version:
         description: Published gguf2mlx version to install
         default: "2.3.0"
@@ -89,6 +93,10 @@ on:
         description: Quantization source mode ('requant' for FP16/direct-quant, or 'preserve' to reuse GGUF blocks on Linux)
         default: requant
         type: string
+      non_affine_fallback:
+        description: Handling for non-affine GGUF blocks (IQ*, Q2_K, Q3_K) in preserve mode ('float16', '4bit', or '8bit')
+        default: float16
+        type: string
       runner:
         description: macOS Apple Silicon runner used only when quantize is true
         default: macos-15
@@ -112,7 +120,7 @@ concurrency:
 jobs:
   convert-publish:
     # MLX only ships Apple Silicon wheels, so quantization pins a macOS runner.
-    runs-on: ${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.quantize && (inputs.runner || 'macos-15') || 'ubuntu-latest' }}
     timeout-minutes: 360
     steps:
       - name: Require Apple Silicon for quantization
@@ -144,6 +152,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           QUANTIZE: ${{ inputs.quantize }}
           QUANT_SOURCE: ${{ inputs.quant_source }}
+          NON_AFFINE_FALLBACK: ${{ inputs.non_affine_fallback || 'float16' }}
         run: |
           set -euo pipefail
           if [ -z "${HF_TOKEN:-}" ]; then
@@ -169,6 +178,16 @@ jobs:
               ;;
             *)
               echo "Unsupported quant_source: must be 'requant' or 'preserve'."
+              exit 1
+              ;;
+          esac
+          case "$NON_AFFINE_FALLBACK" in
+            float16) ;;
+            4bit|8bit)
+              extra="$extra --non-affine-fallback $NON_AFFINE_FALLBACK"
+              ;;
+            *)
+              echo "Unsupported non_affine_fallback: must be 'float16', '4bit', or '8bit'."
               exit 1
               ;;
           esac

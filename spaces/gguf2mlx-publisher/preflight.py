@@ -112,6 +112,7 @@ def preflight_check(
     destination_repo: str,
     source_revision: str = "main",
     quant_source: str = "preserve",
+    non_affine_fallback: str = "float16",
     token: str | None = None,
     max_bytes: int | None = None,
     hub: Any = None,
@@ -145,6 +146,11 @@ def preflight_check(
         return _fail(
             f"Unsupported quant_source {quant_source!r}; choose 'preserve' or 'requant'."
         )
+    if non_affine_fallback not in {"float16", "4bit", "8bit"}:
+        return _fail(
+            f"Unsupported non_affine_fallback {non_affine_fallback!r}; "
+            "choose 'float16', '4bit', or '8bit'."
+        )
     try:
         validate_repo_id(src)
         validate_repo_id(dst)
@@ -160,10 +166,16 @@ def preflight_check(
         match = _NON_AFFINE_FILENAME_RE.search(gguf)
         if match is not None:
             tag = match.group(1).upper()
-            return _fail(
-                f"{tag} uses non-uniform codebooks or 16-value sub-blocks that have no "
-                "exact MLX affine re-expression. Choose a Q4_0/Q4_K/Q5_K/Q6_K/Q8_0 GGUF "
-                "for preserve mode, or switch to FP16 ('requant')."
+            if non_affine_fallback == "float16":
+                return _fail(
+                    f"{tag} uses non-uniform codebooks or 16-value sub-blocks that have no "
+                    "exact MLX affine re-expression. Choose a Q4_0/Q4_K/Q5_K/Q6_K/Q8_0 GGUF "
+                    "for strict preserve mode, select non-affine fallback '4bit'/'8bit' "
+                    "for pure-NumPy affine refit, or switch to FP16 ('requant')."
+                )
+            warnings.append(
+                f"{tag} is non-affine; decoded tensors will be refitted to "
+                f"{non_affine_fallback} MLX affine groups in pure NumPy (inexact tier)."
             )
     else:
         warnings.append(
@@ -228,6 +240,7 @@ def run_space_publish(
     destination_repo: str,
     source_revision: str = "main",
     quant_source: str = "preserve",
+    non_affine_fallback: str = "float16",
     private: bool = True,
     dry_run: bool = False,
     oauth_token: str | None = None,
@@ -248,6 +261,7 @@ def run_space_publish(
         destination_repo=destination_repo,
         source_revision=source_revision,
         quant_source=quant_source,
+        non_affine_fallback=non_affine_fallback,
         token=oauth_token,
         max_bytes=max_bytes,
         hub=preflight_hub,
@@ -255,18 +269,21 @@ def run_space_publish(
     if not report.ok:
         raise PublishError(report.reason)
 
-    result = publish_fn(
-        source_repo=report.source_repo,
-        gguf_file=report.gguf_file,
-        destination_repo=report.destination_repo,
-        source_revision=report.source_revision,
-        token=oauth_token,
-        private=private,
-        quantize=False,
-        quant_source=report.quant_source,
-        dry_run=dry_run,
-        verify_load=False,
-    )
+    publish_kwargs: dict[str, Any] = {
+        "source_repo": report.source_repo,
+        "gguf_file": report.gguf_file,
+        "destination_repo": report.destination_repo,
+        "source_revision": report.source_revision,
+        "token": oauth_token,
+        "private": private,
+        "quantize": False,
+        "quant_source": report.quant_source,
+        "dry_run": dry_run,
+        "verify_load": False,
+    }
+    if non_affine_fallback != "float16":
+        publish_kwargs["non_affine_fallback"] = non_affine_fallback
+    result = publish_fn(**publish_kwargs)
     return {
         "status": "dry_run" if result.dry_run else "published",
         "destination": result.destination,

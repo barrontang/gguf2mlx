@@ -546,6 +546,7 @@ def publish(
     private: bool = True,
     quantize: bool = False,
     quant_source: str = "requant",
+    non_affine_fallback: str = "float16",
     q_bits: int = 4,
     q_group_size: int | None = None,
     q_mode: str = "affine",
@@ -577,6 +578,11 @@ def publish(
     validate_gguf_file(gguf)
     if quant_source not in {"preserve", "requant"}:
         raise PublishError(f"unsupported quant source: {quant_source}")
+    if non_affine_fallback not in {"float16", "4bit", "8bit"}:
+        raise PublishError(
+            f"unsupported non-affine fallback: {non_affine_fallback} "
+            "(choose 'float16', '4bit', or '8bit')"
+        )
 
     client = hub if hub is not None else HuggingFaceHub(token=token)
     convert_impl = convert_fn or _default_convert()
@@ -617,17 +623,22 @@ def publish(
 
         wants_quant = quantize or quant_source == "preserve"
         output = root / "mlx"
+        convert_kwargs: dict[str, Any] = {
+            "dtype": dtype,
+            "quantize": wants_quant,
+            "q_bits": q_bits,
+            "q_group_size": q_group_size,
+            "q_mode": q_mode,
+            "direct_quant": wants_quant,
+            "quant_source": quant_source,
+            "model_type": "llm",
+        }
+        if non_affine_fallback != "float16":
+            convert_kwargs["non_affine_fallback"] = non_affine_fallback
         converted = convert_impl(
             str(merged),
             str(output),
-            dtype=dtype,
-            quantize=wants_quant,
-            q_bits=q_bits,
-            q_group_size=q_group_size,
-            q_mode=q_mode,
-            direct_quant=wants_quant,
-            quant_source=quant_source,
-            model_type="llm",
+            **convert_kwargs,
         )
         if not converted:
             raise PublishError(f"conversion of {source}@{revision} GGUF did not succeed")
@@ -652,6 +663,8 @@ def publish(
             "--q-mode", q_mode,
             "--dtype", dtype,
         ]
+        if non_affine_fallback != "float16":
+            command.extend(["--non-affine-fallback", non_affine_fallback])
         if not private:
             command.append("--no-private")
         if quantize:

@@ -18,6 +18,7 @@ from .base import (
 from .gemma import Gemma1Adapter, Gemma4Adapter, Gemma23Adapter
 from .llama import LlamaAdapter, MistralAdapter, MixtralAdapter, StableLMAdapter
 from .mla import DeepSeekAdapter, GLM4MoEAdapter, GLMDSAAdapter
+from .olmo2 import OLMo2Adapter
 from .phi import PhiAdapter
 from .qwen import (
     Qwen2Adapter,
@@ -48,6 +49,7 @@ def build_default_registry() -> AdapterRegistry:
         Gemma23Adapter(),
         Gemma4Adapter(),
         PhiAdapter(),
+        OLMo2Adapter(),
         DeepSeekAdapter(),
         GLM4MoEAdapter(),
         GLMDSAAdapter(),
@@ -85,6 +87,7 @@ __all__ = [
     "MixtralAdapter",
     "MoEContract",
     "ModelAdapter",
+    "OLMo2Adapter",
     "PhiAdapter",
     "PreservePolicy",
     "Qwen2Adapter",

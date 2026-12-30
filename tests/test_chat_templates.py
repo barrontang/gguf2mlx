@@ -40,3 +40,28 @@ def test_canonical_chat_template_resolves_aliases_and_unknowns():
     for alias in ("qwen3_5", "qwen3.5", "qwen36", "qwen3.8"):
         assert get_canonical_chat_template(alias) == qwen35
     assert get_canonical_chat_template("unknown_arch") is None
+
+
+def test_convert_fallback_chat_template_writes_canonical_template(tmp_path):
+    from gguf2mlx import gguf2mlx as core
+    from tests.quant_fixtures import write_llama_gguf
+
+    source = write_llama_gguf(tmp_path / "llama.gguf", arch="llama", seed=7)
+    out_default = tmp_path / "default"
+    assert core.convert(str(source), str(out_default), quant_source="preserve") is True
+    assert not (out_default / "chat_template.jinja").exists()
+
+    out_fallback = tmp_path / "fallback"
+    assert (
+        core.convert(
+            str(source),
+            str(out_fallback),
+            quant_source="preserve",
+            fallback_chat_template=True,
+        )
+        is True
+    )
+    template_path = out_fallback / "chat_template.jinja"
+    assert template_path.is_file()
+    rendered = validate_chat_template(template_path.read_text(encoding="utf-8"))
+    assert set(rendered) == set(CONVERSATION_SHAPES)

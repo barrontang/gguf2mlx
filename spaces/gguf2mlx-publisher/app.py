@@ -28,6 +28,7 @@ def _handle_preflight(
     destination_repo: str,
     source_revision: str,
     quant_source: str,
+    non_affine_fallback: str = "float16",
     oauth_token: gr.OAuthToken | None = None,
 ) -> tuple[str, dict[str, Any]]:
     report = preflight_check(
@@ -36,6 +37,7 @@ def _handle_preflight(
         destination_repo=destination_repo,
         source_revision=source_revision,
         quant_source=quant_source,
+        non_affine_fallback=non_affine_fallback,
         token=_extract_token(oauth_token),
     )
     payload: dict[str, Any] = {
@@ -70,6 +72,7 @@ def _handle_publish(
     destination_repo: str,
     source_revision: str,
     quant_source: str,
+    non_affine_fallback: str,
     private: bool,
     dry_run: bool,
     oauth_token: gr.OAuthToken | None = None,
@@ -81,6 +84,7 @@ def _handle_publish(
             destination_repo=destination_repo,
             source_revision=source_revision,
             quant_source=quant_source,
+            non_affine_fallback=non_affine_fallback,
             private=private,
             dry_run=dry_run,
             oauth_token=_extract_token(oauth_token),
@@ -115,7 +119,8 @@ def build_app() -> gr.Blocks:
             f"re-quantizing).\n\n"
             f"- **Source size limit:** {cap_label} (`preserve`) / half for `requant` (FP16)\n"
             f"- **Preserve-supported architectures:** `{arches}`\n"
-            f"- **Not supported in preserve mode:** `IQ*`, `Q2_K`, `Q3_K` (blocked upfront)"
+            f"- **Non-affine GGUFs (`IQ*`, `Q2_K`, `Q3_K`):** blocked by default in strict "
+            f"`preserve` mode; choose `non_affine_fallback = 4bit` or `8bit` for pure-NumPy refit"
         )
 
         with gr.Row():
@@ -148,6 +153,12 @@ def build_app() -> gr.Blocks:
                 label="Quantization Mode",
                 info="preserve keeps GGUF blocks on MLX's 32-value grid; requant emits FP16.",
             )
+            non_affine_fallback = gr.Radio(
+                choices=["float16", "4bit", "8bit"],
+                value="float16",
+                label="Non-Affine Fallback (IQ*/Q2_K/Q3_K)",
+                info="float16 blocks non-affine GGUFs; 4bit/8bit refits them in pure NumPy.",
+            )
             private = gr.Checkbox(value=True, label="Create destination repo as Private")
             dry_run = gr.Checkbox(
                 value=False, label="Dry Run (convert & inspect without uploading)"
@@ -162,7 +173,14 @@ def build_app() -> gr.Blocks:
 
         preflight_btn.click(
             fn=_handle_preflight,
-            inputs=[source_repo, gguf_file, destination_repo, source_revision, quant_source],
+            inputs=[
+                source_repo,
+                gguf_file,
+                destination_repo,
+                source_revision,
+                quant_source,
+                non_affine_fallback,
+            ],
             outputs=[status_md, details_json],
         )
         publish_btn.click(
@@ -173,6 +191,7 @@ def build_app() -> gr.Blocks:
                 destination_repo,
                 source_revision,
                 quant_source,
+                non_affine_fallback,
                 private,
                 dry_run,
             ],

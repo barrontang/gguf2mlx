@@ -28,6 +28,7 @@ Qwen2.5-VL, Qwen3-VL, and a dense MiniCPM-V 4.7 1B adapter.
 | Gemma | `gemma`, `gemma2`, `gemma3`, text-only `gemma4` | ✅ + preserve | ✅ Gemma-2-2B Q4_K_M/Q8_0 real GGUF in CI (`gemma`, `gemma3`, `gemma4` stay fixture-only) | Gemma4 MoE layout supported | — | ✅ generic package/verify | ❌ |
 | Phi | `phi3` (Phi-3 and Phi-4; Phi-4 alias) | ✅ + preserve (Phi-3 4K/LongRoPE and Phi-4 fixtures) | ✅ Phi-3-mini Q4_K_M/Q8_0 real GGUF in CI plus synthetic GGUF | ❌ | — | ✅ generic package/verify | ❌ |
 | StableLM | `stablelm` | ✅ + preserve | ❌ | ❌ | — | ✅ generic package/verify | ❌ |
+| OLMo 2 | `olmo2` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.olmo2`) | ❌ | — | ✅ generic package/verify | ❌ |
 | GLM | `glm-dsa` | ⚠️ experimental | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | LLaVA | `llava`, or `llama` + CLIP/mmproj | ✅ direct/hybrid fixture-validated | Tiny image-path parity; pretrained quality unverified | ❌ | Language-only 4-bit | ✅ generic package/verify | ✅ Llama + CLIP only |
 | LLaVA-NeXT (anyres) | `llava_next` + CLIP-L/336 `mmproj` | ✅ direct (no HF vision) | ✅ llava-v1.6-vicuna-7b Q4_K_M + F16 mmproj: 378/378 mmproj tensors consumed, 380/380 emitted names match the HF index by name and shape, 375/375 tower parameters load strictly into mlx-vlm and the tower runs. The text half must come from the same HF checkpoint: llama.cpp's LLaVA exports drop the `<image>` row and are refused by name | ❌ | Not measured | ✅ generic package/verify | ✅ CLIP + anyres projector + `model.image_newline` |
@@ -85,7 +86,7 @@ minimum pinned `mlx-lm`/`mlx-vlm` registries.
 | `mistral`, `phi4` | share `llama`'s tensor map and `phi3`'s sliding-window adapter, both pinned |
 | `mixtral` | 8x7B MoE; the smallest public quant is ~18 GB, over the per-runner budget. `tests/test_mixtral.py` pins both on-disk layouts and checks every emitted name against `mlx_lm.models.mixtral` instead |
 | `qwen36`, `qwen38` (and their alias spellings) | newer hybrid variants share the dense Qwen3.5 adapter and are fixture-tested; only `qwen35` has a pinned real-model case |
-| `stablelm` | adapter ships; no pinned public GGUF yet |
+| `stablelm`, `olmo2` | adapters ship with preserve support; no pinned public GGUF yet |
 | `qwen2_vl`, `qwen3_vl` | full VLM entries need the matching HF repo beside the GGUF; `vision.yml` owns that path |
 
 Pin an entry by adding it to `tests/load_matrix.json` and deleting its line from
@@ -176,7 +177,7 @@ These may still be recognized by metadata or `--skip-weights`, but they are
 `arctic`, `baichuan`, `bert`, `bitnet`, `bloom`, `chameleon`, `chatglm`,
 `codeshell`, `command-r`, `command-r-plus`, `dbrx`, `exaone`, `falcon`,
 `gpt2`, `gptneox`, `granite`, `grok-1`, `jais`, `minicpm`,
-`minicpm3`, `mpt`, `nemotron`, `olmo`, `olmo2`, `openelm`, `orion`, `phi`,
+`minicpm3`, `mpt`, `nemotron`, `olmo`, `openelm`, `orion`, `phi`,
 `phi2`, `plamo`, `refact`, `smolm`, `starcoder`, `t5`, and `xverse`.
 
 That means no more silent "Llama fallback" producing invalid outputs for

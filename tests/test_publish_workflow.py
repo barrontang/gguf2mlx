@@ -62,6 +62,7 @@ def test_workflow_declares_the_expected_call_interface():
         "dry_run",
         "quantize",
         "quant_source",
+        "non_affine_fallback",
         "runner",
         "converter_version",
     }
@@ -73,7 +74,10 @@ def test_workflow_declares_the_expected_call_interface():
 
 
 def test_float16_runs_on_linux_and_only_quantization_requires_apple_silicon():
-    assert JOB["runs-on"] == "${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}"
+    assert (
+        JOB["runs-on"]
+        == "${{ inputs.quantize && (inputs.runner || 'macos-15') || 'ubuntu-latest' }}"
+    )
     guard = _step("Require Apple Silicon for quantization")
     assert guard["if"] == "inputs.quantize"
     assert 'test "$(uname -m)" = arm64' in guard["run"]
@@ -119,7 +123,11 @@ def test_workflow_exposes_preserve_mode_without_requiring_macos_runner():
     assert "HF_TOKEN secret is not set." in body
     assert 'quant_source=preserve cannot be combined with quantize=true.' in body
     # Preserve mode runs on ubuntu-latest because it is NumPy-only.
-    assert JOB["runs-on"] == "${{ inputs.quantize && inputs.runner || 'ubuntu-latest' }}"
+    assert (
+        JOB["runs-on"]
+        == "${{ inputs.quantize && (inputs.runner || 'macos-15') || 'ubuntu-latest' }}"
+    )
+    assert "--non-affine-fallback $NON_AFFINE_FALLBACK" in body
 
 
 def test_workflow_dispatch_provides_free_one_click_ui_within_github_input_limit():

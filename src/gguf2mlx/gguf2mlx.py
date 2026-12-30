@@ -480,6 +480,8 @@ def extract_tokenizer(
     arch: str = "llama",
     model_max_length: int | None = None,
     additional_special_token_ids: list[int] | None = None,
+    *,
+    fallback_chat_template: bool = False,
 ) -> None:
     """Extract tokenizer from GGUF metadata and save standard files."""
     source_model = (get_metadata_str(reader, "tokenizer.ggml.model") or "bpe").lower()
@@ -741,7 +743,7 @@ def extract_tokenizer(
                     for token, token_id in special_ids
                 },
             }
-    chat_template = _get_chat_template(reader, arch)
+    chat_template = _get_chat_template(reader, arch, use_fallback=fallback_chat_template)
     if chat_template:
         tokenizer_config["chat_template"] = chat_template
         (output_dir / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
@@ -1856,6 +1858,7 @@ def _convert_preserved(
     weight_audit: bool = True,
     fallback: str = "6bit",
     non_affine_fallback: str = "float16",
+    fallback_chat_template: bool = False,
 ) -> bool:
     """Convert a GGUF to MLX without requantizing, reusing its codes."""
     if fallback not in gguf_codes.PRESERVE_FALLBACK_CHOICES:
@@ -1906,7 +1909,11 @@ def _convert_preserved(
     with open(output_path / "config.json", "w") as handle:
         json.dump(config, handle, indent=2)
     extract_tokenizer(
-        reader, output_path, arch, config["max_position_embeddings"]
+        reader,
+        output_path,
+        arch,
+        config["max_position_embeddings"],
+        fallback_chat_template=fallback_chat_template,
     )
 
     print("\n[preserve] Re-expressing quantized blocks on the affine grid...")
@@ -1961,6 +1968,7 @@ def _convert_direct_quantized(
     moe_router_protect: bool = True,
     mixed_precision: bool = False,
     max_shard_bytes: int | None = None,
+    fallback_chat_template: bool = False,
 ) -> bool:
     """Convert GGUF directly into quantized MLX-LM-compatible shards."""
     gguf_file = Path(gguf_path)
@@ -2010,7 +2018,14 @@ def _convert_direct_quantized(
             )
         ]} if arch in QWEN_VL_TEXT_ARCHES else {}
     )
-    extract_tokenizer(reader, output_path, arch, config["max_position_embeddings"], **token_options)
+    extract_tokenizer(
+        reader,
+        output_path,
+        arch,
+        config["max_position_embeddings"],
+        fallback_chat_template=fallback_chat_template,
+        **token_options,
+    )
 
     print("\n[direct-quant] Converting tensors with bounded memory...")
     try:
@@ -2071,6 +2086,7 @@ def _convert(
     gguf_path: str, output_dir: str, dtype: str = "float16",
     max_shard_bytes: int = int(4.5 * 1e9),
     weight_audit: bool = True,
+    fallback_chat_template: bool = False,
 ) -> bool:
     """Convert a GGUF file to MLX-compatible safetensors format."""
 
@@ -2191,7 +2207,14 @@ def _convert(
             )
         ]} if arch in QWEN_VL_TEXT_ARCHES else {}
     )
-    extract_tokenizer(reader, output_path, arch, config["max_position_embeddings"], **token_options)
+    extract_tokenizer(
+        reader,
+        output_path,
+        arch,
+        config["max_position_embeddings"],
+        fallback_chat_template=fallback_chat_template,
+        **token_options,
+    )
 
     # Step 4: Extract, dequantize, and convert weights
     print("\n[4/5] Extracting and converting weights...")
@@ -2318,6 +2341,7 @@ def convert(
     quant_source: str | None = None,
     preserve_fallback: str = "6bit",
     non_affine_fallback: str = "float16",
+    fallback_chat_template: bool = False,
     force: bool = False,
 ) -> bool:
     """Convert into a staging directory so failed runs never leave partial output."""
@@ -2556,6 +2580,7 @@ def convert(
                     weight_audit=weight_audit,
                     fallback=preserve_fallback,
                     non_affine_fallback=non_affine_fallback,
+                    fallback_chat_template=fallback_chat_template,
                 )
             except Exception as error:  # noqa: BLE001
                 print(f"❌ Preserve conversion failed: {error}")
@@ -2565,6 +2590,9 @@ def convert(
             final_stage_path = direct_quantized_output_path
         elif quantize and direct_quant:
             try:
+                direct_extra = (
+                    {"fallback_chat_template": True} if fallback_chat_template else {}
+                )
                 succeeded = _convert_direct_quantized(
                     gguf_path,
                     str(direct_quantized_output_path),
@@ -2574,6 +2602,7 @@ def convert(
                     q_mode=q_mode,
                     moe_router_protect=moe_router_protect,
                     mixed_precision=mixed_precision,
+                    **direct_extra,
                     **shard_options,
                 )
             except Exception as error:  # noqa: BLE001
@@ -2584,8 +2613,15 @@ def convert(
             final_stage_path = direct_quantized_output_path
         else:
             try:
+                convert_extra = (
+                    {"fallback_chat_template": True} if fallback_chat_template else {}
+                )
                 succeeded = _convert(
-                    gguf_path, str(fp_output_path), dtype, weight_audit=weight_audit,
+                    gguf_path,
+                    str(fp_output_path),
+                    dtype,
+                    weight_audit=weight_audit,
+                    **convert_extra,
                     **shard_options,
                 )
             except Exception as error:  # noqa: BLE001

@@ -188,3 +188,28 @@ def test_run_space_publish_requires_oauth_token_unless_dry_run() -> None:
     assert live["status"] == "published"
     assert live["destination_url"] == "https://huggingface.co/user/model-MLX"
     assert captured[1]["token"] == "hf_oauth_token"
+
+
+def test_preflight_allows_non_affine_when_refit_fallback_selected() -> None:
+    """Selecting non_affine_fallback=4bit unlocks IQ*/Q2_K/Q3_K in HF Space preflight."""
+    hub = _FakeSpaceHub(files={"model-IQ4_XS.gguf": 500 * 1024**2})
+    blocked = PREFLIGHT.preflight_check(
+        source_repo="org/model-GGUF",
+        gguf_file="model-IQ4_XS.gguf",
+        destination_repo="user/model-MLX",
+        quant_source="preserve",
+        non_affine_fallback="float16",
+        hub=hub,
+    )
+    assert blocked.ok is False
+
+    allowed = PREFLIGHT.preflight_check(
+        source_repo="org/model-GGUF",
+        gguf_file="model-IQ4_XS.gguf",
+        destination_repo="user/model-MLX",
+        quant_source="preserve",
+        non_affine_fallback="4bit",
+        hub=hub,
+    )
+    assert allowed.ok is True
+    assert any("IQ4_XS" in w and "4bit" in w for w in allowed.warnings)
