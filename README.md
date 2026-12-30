@@ -3,16 +3,26 @@
 <div align="center">
 
 [![PyPI](https://img.shields.io/pypi/v/gguf2mlx.svg)](https://pypi.org/project/gguf2mlx/)
+[![PyPI Downloads](https://static.pepy.tech/badge/gguf2mlx)](https://pepy.tech/projects/gguf2mlx)
 [![CI](https://github.com/barrontang/gguf2mlx/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/barrontang/gguf2mlx/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 
-**GGUF → HF-style safetensors that MLX-LM and `mlx-vlm` can load.
-Explicit architecture contracts, no silent precision downgrade, fail-closed when a layout is not supported.**
+**Convert GGUF LLMs and Vision-Language Models into MLX-LM / `mlx-vlm` safetensors —
+without double-quantizing, without silent fallbacks, and runnable on Linux or Apple Silicon.**
 
-[Quick start](#quick-start) · [Supported models](#supported-models) · [Vision](#vision-language-models) · [Docs](#documentation)
+[Quick start](#quick-start) · [Preserve quant](#preserve-gguf-quantization) · [Supported models](#supported-models) · [Vision (VLM)](#vision-language-models) · [Docs](#documentation)
 
 </div>
+
+```bash
+pip install gguf2mlx
+gguf2mlx convert --input model-Q4_K_M.gguf --output ./mlx-model --quant-source preserve
+```
+
+- **No double-quantization (`--quant-source preserve`)**: re-expresses GGUF blocks (`Q4_0`–`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`) directly onto MLX's 32-value affine grid in pure NumPy — works on Linux CI and [Hugging Face Spaces](spaces/gguf2mlx-publisher/README.md) without Apple Silicon (plus opt-in `--non-affine-fallback 4bit` for `IQ*`/`Q2_K`/`Q3_K`).
+- **Vision-language & MoE built in**: **24 canonical LLM architectures** (Llama, Mistral, Mixtral, Qwen2/3/3.5, Qwen MoE, Gemma 1–4, Phi-3/4, DeepSeek, GLM, StableLM, OLMo 2) plus **6 explicit VLM adapters** (LLaVA-1.5, LLaVA-NeXT, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, MiniCPM-V 4.7).
+- **Fail-closed & weight-audited**: explicit architecture contracts (no silent "Llama fallback") and automatic per-tensor weight-fidelity gating (`conversion_report.json` + `gguf2mlx verify`).
 
 ---
 
@@ -43,16 +53,16 @@ pipx install gguf2mlx           # isolated CLI; or: uv tool install gguf2mlx
 ## Quick start
 
 ```bash
-# GGUF -> FP16 MLX-LM directory
-gguf2mlx --input model.gguf --output ./mlx-model
-
-# GGUF -> 4-bit with bounded memory (no FP16 staging directory)
-gguf2mlx --input model-Q4_K_M.gguf --output ./mlx-model-4bit \
-  --quantize --direct-quant --q-bits 4 --q-group-size 64 --q-mode affine
-
-# Reuse the GGUF blocks instead of quantizing the FP16 copy again
+# 1. Reuse the GGUF blocks directly (recommended — fast, no second quantization, Linux-compatible)
 gguf2mlx convert --input model-Q4_K_M.gguf --output ./mlx-model-preserved \
   --quant-source preserve
+
+# 2. GGUF -> FP16 MLX-LM directory
+gguf2mlx --input model.gguf --output ./mlx-model
+
+# 3. GGUF -> 4-bit with bounded memory (no FP16 staging directory)
+gguf2mlx --input model-Q4_K_M.gguf --output ./mlx-model-4bit \
+  --quantize --direct-quant --q-bits 4 --q-group-size 64 --q-mode affine
 
 # Package / verify a directory as a .mlx bundle: see docs/mlx-bundle.md
 ```

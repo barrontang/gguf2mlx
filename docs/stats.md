@@ -1,8 +1,22 @@
 # Project statistics
 
-Repository traffic for `gguf2mlx` is tracked outside this repository.
+Repository traffic for `gguf2mlx` is tracked outside this repository, alongside
+live PyPI download metrics below.
 
+[![PyPI Downloads (total)](https://static.pepy.tech/badge/gguf2mlx)](https://pepy.tech/projects/gguf2mlx)
+[![PyPI Downloads (month)](https://static.pepy.tech/badge/gguf2mlx/month)](https://pepy.tech/projects/gguf2mlx)
 ![Clones](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/barrontang/69d5290820f2cdef0a444118f04febcb/raw)
+
+## PyPI adoption
+
+Because `gguf2mlx` is distributed primarily through PyPI (`pip install gguf2mlx`),
+PyPI download telemetry reflects real user adoption much more accurately than
+GitHub Release asset counts:
+
+- **[Pepy.tech](https://pepy.tech/projects/gguf2mlx)** — total, monthly, and
+  per-version download history
+- **[PyPI Stats](https://pypistats.org/packages/gguf2mlx)** — daily/weekly
+  download breakdown by Python version and platform
 
 ## Where the dashboard went
 
