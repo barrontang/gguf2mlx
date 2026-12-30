@@ -593,3 +593,181 @@ def test_olmo2_adapter_converts_fp16_and_preserve(tmp_path: Path) -> None:
     assert p_report["preserve"]["preserved_by_qtype"] == {"Q4_K": 7, "Q8_0": 1}
     assert "model.layers.0.post_attention_layernorm.weight" in p_report["tensor_layout"]
     assert "model.layers.0.self_attn.q_norm.weight" in p_report["tensor_layout"]
+
+
+def test_granite_and_smollm3_adapters_preserve_and_emit_config(tmp_path: Path) -> None:
+    """Granite (4 multipliers) and SmolLM3 (NoPE layers) convert cleanly in preserve mode."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(61)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    for arch in ("granite", "smollm3"):
+        gguf_path = tmp_path / f"{arch}.gguf"
+        writer = GGUFWriter(str(gguf_path), arch)
+        writer.add_name(f"synthetic-{arch}")
+        writer.add_uint32(f"{arch}.vocab_size", vocab)
+        writer.add_uint32(f"{arch}.embedding_length", hidden)
+        writer.add_uint32(f"{arch}.block_count", 4 if arch == "smollm3" else 1)
+        writer.add_uint32(f"{arch}.attention.head_count", 4)
+        writer.add_uint32(f"{arch}.attention.head_count_kv", 2)
+        writer.add_uint32(f"{arch}.feed_forward_length", inter)
+        writer.add_uint32(f"{arch}.context_length", 128)
+        writer.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5)
+        if arch == "granite":
+            writer.add_float32("granite.embedding_scale", 12.0)
+            writer.add_float32("granite.logit_scale", 16.0)
+            writer.add_float32("granite.residual_scale", 0.22)
+            writer.add_float32("granite.attention.scale", 0.015625)
+        else:
+            writer.add_uint32("smollm3.attention.no_rope_layer_interval", 4)
+        writer.add_token_list([f"t{i}" for i in range(vocab)])
+        writer.add_token_types([1] * vocab)
+
+        writer.add_tensor(
+            "token_embd.weight",
+            encode_q8_0(_mat(vocab, hidden)),
+            raw_dtype=GGMLQuantizationType.Q8_0,
+        )
+        layers = 4 if arch == "smollm3" else 1
+        ones = np.ones((hidden,), dtype=np.float32)
+        for layer in range(layers):
+            for suffix, rows, cols in (
+                ("attn_q", hidden, hidden),
+                ("attn_k", hidden // 2, hidden),
+                ("attn_v", hidden // 2, hidden),
+                ("attn_output", hidden, hidden),
+                ("ffn_gate", inter, hidden),
+                ("ffn_up", inter, hidden),
+                ("ffn_down", hidden, inter),
+            ):
+                writer.add_tensor(
+                    f"blk.{layer}.{suffix}.weight",
+                    encode_q4_k(_mat(rows, cols)),
+                    raw_dtype=GGMLQuantizationType.Q4_K,
+                )
+            writer.add_tensor(f"blk.{layer}.attn_norm.weight", ones)
+            writer.add_tensor(f"blk.{layer}.ffn_norm.weight", ones)
+        writer.add_tensor("output_norm.weight", ones)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+        out_dir = tmp_path / f"{arch}_out"
+        assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+        report = json.loads((out_dir / "conversion_report.json").read_text())
+        assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+        cfg = json.loads((out_dir / "config.json").read_text())
+        assert cfg["model_type"] == arch
+        if arch == "granite":
+            assert cfg["embedding_multiplier"] == 12.0
+            assert cfg["logits_scaling"] == 16.0
+            assert cfg["residual_multiplier"] == pytest.approx(0.22)
+            assert cfg["attention_multiplier"] == pytest.approx(0.015625)
+        else:
+            assert cfg["no_rope_layer_interval"] == 4
+            assert cfg["no_rope_layers"] == [1, 1, 1, 0]
+
+
+def test_qwen35moe_adapter_preserves_3d_experts_and_keeps_ssm_float(tmp_path: Path) -> None:
+    """Qwen3.5 MoE preserves 3D experts + projections, protects routers, keeps SSM float."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab, experts = 256, 256, 32, 2
+    rng = np.random.default_rng(71)
+    gguf_path = tmp_path / "qwen35moe.gguf"
+    writer = GGUFWriter(str(gguf_path), "qwen35moe")
+    writer.add_name("synthetic-qwen35moe")
+    writer.add_uint32("qwen35moe.vocab_size", vocab)
+    writer.add_uint32("qwen35moe.embedding_length", hidden)
+    writer.add_uint32("qwen35moe.block_count", 1)
+    writer.add_uint32("qwen35moe.attention.head_count", 4)
+    writer.add_uint32("qwen35moe.attention.head_count_kv", 2)
+    writer.add_uint32("qwen35moe.feed_forward_length", inter)
+    writer.add_uint32("qwen35moe.expert_feed_forward_length", inter)
+    writer.add_uint32("qwen35moe.expert_shared_feed_forward_length", inter)
+    writer.add_uint32("qwen35moe.expert_count", experts)
+    writer.add_uint32("qwen35moe.expert_used_count", 1)
+    writer.add_uint32("qwen35moe.context_length", 128)
+    writer.add_float32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(*shape: int) -> np.ndarray:
+        return rng.standard_normal(shape).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    writer.add_tensor(
+        "blk.0.attn_qkv.weight",
+        encode_q4_k(_mat(hidden * 3, hidden)),
+        raw_dtype=GGMLQuantizationType.Q4_K,
+    )
+    writer.add_tensor(
+        "blk.0.ssm_out.weight",
+        encode_q4_k(_mat(hidden, hidden)),
+        raw_dtype=GGMLQuantizationType.Q4_K,
+    )
+    writer.add_tensor("blk.0.ssm_a", -np.ones((4,), dtype=np.float32))
+    writer.add_tensor("blk.0.ssm_conv1d.weight", np.ones((hidden, 4), dtype=np.float32))
+    writer.add_tensor(
+        "blk.0.ffn_gate_inp.weight",
+        encode_q8_0(_mat(experts, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    writer.add_tensor(
+        "blk.0.ffn_gate_inp_shexp.weight",
+        np.ones((1, hidden), dtype=np.float32),
+    )
+    for proj, rows, cols in (
+        ("gate", inter, hidden),
+        ("up", inter, hidden),
+        ("down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.ffn_{proj}_exps.weight",
+            encode_q4_k(_mat(experts, rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+        writer.add_tensor(
+            f"blk.0.ffn_{proj}_shexp.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("blk.0.post_attention_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    out_dir = tmp_path / "qwen35moe_out"
+    assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+    report = json.loads((out_dir / "conversion_report.json").read_text())
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["kept_float16"]["counts"]["moe_router_protected"] == 1
+    assert report["tensor_layout"]["model.layers.0.linear_attn.A_log"]["layout"] == "transformed"
+    assert (
+        report["tensor_layout"]["model.layers.0.linear_attn.conv1d.weight"]["layout"]
+        == "reshaped"
+    )
+    assert "model.layers.0.mlp.switch_mlp.gate_proj.weight" in report["preserve"]["plan"]
+    assert "model.layers.0.mlp.shared_expert.gate_proj.weight" in report["preserve"]["plan"]
+    cfg = json.loads((out_dir / "config.json").read_text())
+    assert cfg["model_type"] == "qwen3_5_moe"
+    assert cfg["num_experts"] == experts
+    assert cfg["moe_intermediate_size"] == inter
+    assert cfg["shared_expert_intermediate_size"] == inter

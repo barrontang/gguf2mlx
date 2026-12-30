@@ -37,6 +37,7 @@ EXPECTED_LLM_MODEL_TYPES = frozenset({
     "gemma4_text",
     "glm4_moe",
     "glm_moe_dsa",
+    "granite",
     "llama",
     "mistral",
     "mixtral",
@@ -46,7 +47,9 @@ EXPECTED_LLM_MODEL_TYPES = frozenset({
     "qwen2_moe",
     "qwen3",
     "qwen3_5",
+    "qwen3_5_moe",
     "qwen3_moe",
+    "smollm3",
     "stablelm",
 })
 EXPECTED_VLM_MODEL_TYPES = frozenset(vlm.ARCHITECTURE_REGISTRY)

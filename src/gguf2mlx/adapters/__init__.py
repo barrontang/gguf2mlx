@@ -16,6 +16,7 @@ from .base import (
     TransformState,
 )
 from .gemma import Gemma1Adapter, Gemma4Adapter, Gemma23Adapter
+from .granite import GraniteAdapter
 from .llama import LlamaAdapter, MistralAdapter, MixtralAdapter, StableLMAdapter
 from .mla import DeepSeekAdapter, GLM4MoEAdapter, GLMDSAAdapter
 from .olmo2 import OLMo2Adapter
@@ -26,9 +27,11 @@ from .qwen import (
     Qwen3Adapter,
     Qwen3MoEAdapter,
     Qwen35Adapter,
+    Qwen35MoEAdapter,
     QwenVLTextAdapter,
 )
 from .registry import AdapterRegistry
+from .smollm3 import SmolLM3Adapter
 
 
 def build_default_registry() -> AdapterRegistry:
@@ -42,6 +45,7 @@ def build_default_registry() -> AdapterRegistry:
         Qwen2Adapter(),
         Qwen3Adapter(),
         Qwen35Adapter(),
+        Qwen35MoEAdapter(),
         Qwen2MoEAdapter(),
         Qwen3MoEAdapter(),
         QwenVLTextAdapter(),
@@ -50,6 +54,8 @@ def build_default_registry() -> AdapterRegistry:
         Gemma4Adapter(),
         PhiAdapter(),
         OLMo2Adapter(),
+        GraniteAdapter(),
+        SmolLM3Adapter(),
         DeepSeekAdapter(),
         GLM4MoEAdapter(),
         GLMDSAAdapter(),
@@ -81,6 +87,7 @@ __all__ = [
     "Gemma1Adapter",
     "Gemma4Adapter",
     "Gemma23Adapter",
+    "GraniteAdapter",
     "HybridAttentionContract",
     "LlamaAdapter",
     "MistralAdapter",
@@ -95,7 +102,9 @@ __all__ = [
     "Qwen3Adapter",
     "Qwen3MoEAdapter",
     "Qwen35Adapter",
+    "Qwen35MoEAdapter",
     "QwenVLTextAdapter",
+    "SmolLM3Adapter",
     "StableLMAdapter",
     "TransformState",
     "build_default_registry",

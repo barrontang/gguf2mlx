@@ -221,6 +221,84 @@ class Qwen35Adapter(ModelAdapter):
         return "identity"
 
 
+class Qwen35MoEAdapter(Qwen35Adapter):
+    """Qwen3.5 MoE hybrid-attention adapter (Gated DeltaNet + switch_mlp + shared expert)."""
+
+    name = "qwen35moe"
+    arch_ids = ("qwen35moe",)
+    hf_model_types: ClassVar[dict[str, str]] = {"qwen35moe": "qwen3_5_moe"}
+    strict_tensors = True
+    direct_quant_supported = True
+    moe = MoEContract(
+        router_source="ffn_gate_inp.weight",
+        router_target="mlp.gate.weight",
+        experts_target_prefix="mlp.switch_mlp",
+        shared_expert_prefix="mlp.shared_expert",
+        shared_expert_gate="mlp.shared_expert_gate.weight",
+    )
+    preserve = PreservePolicy(supported=True)
+
+    def validate_variant(self, reader: GGUFReader, arch: str) -> str | None:
+        return None
+
+    def prepare_config_reader(
+        self, reader: GGUFReader, arch: str
+    ) -> tuple[GGUFReader, str]:
+        if arch != "qwen35moe":
+            return alias_metadata_reader(reader, arch, "qwen35moe"), arch
+        return reader, arch
+
+    def override_config(
+        self,
+        reader: GGUFReader,
+        arch: str,
+        config: dict[str, Any],
+        *,
+        ffn_size: int,
+        shared_ffn_size: int,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        config = super().override_config(
+            reader,
+            arch,
+            config,
+            ffn_size=ffn_size,
+            shared_ffn_size=shared_ffn_size,
+            strict=strict,
+        )
+        num_experts = get_metadata_int(reader, f"{arch}.expert_count") or 64
+        num_experts_per_tok = get_metadata_int(reader, f"{arch}.expert_used_count") or 8
+        config.update({
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "num_experts": num_experts,
+            "num_experts_per_tok": num_experts_per_tok,
+            "moe_intermediate_size": ffn_size,
+            "shared_expert_intermediate_size": shared_ffn_size,
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+        })
+        return config
+
+    def map_tensor_name(self, gguf_name: str, arch: str) -> str:
+        match = re.fullmatch(r"blk\.(\d+)\.(.+)", gguf_name)
+        if match is not None:
+            layer_idx, rest = match.groups()
+            moe_suffix = {
+                "ffn_gate_inp.weight": "mlp.gate.weight",
+                "ffn_gate_exps.weight": "mlp.switch_mlp.gate_proj.weight",
+                "ffn_up_exps.weight": "mlp.switch_mlp.up_proj.weight",
+                "ffn_down_exps.weight": "mlp.switch_mlp.down_proj.weight",
+                "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+                "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+                "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+                "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+            }.get(rest)
+            if moe_suffix is not None:
+                return f"model.layers.{layer_idx}.{moe_suffix}"
+        return super().map_tensor_name(gguf_name, arch)
+
+
 class Qwen2MoEAdapter(ModelAdapter):
     """Qwen2-MoE (Qwen1.5-MoE) adapter with shared expert + shared expert gate."""
 

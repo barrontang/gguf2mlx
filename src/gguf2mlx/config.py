@@ -215,6 +215,8 @@ def build_config(
     if arch in (
         "qwen2moe",
         "qwen3moe",
+        "qwen35moe",
+        "qwen3_5_moe",
         "deepseek2",
         "deepseek3",
         "glm4moe",

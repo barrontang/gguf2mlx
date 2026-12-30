@@ -60,6 +60,16 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "fused_gate": None,
         "correction_bias": None,
     },
+    # Qwen3.5 MoE combines Qwen3.5's hybrid attention with Qwen2-MoE's
+    # switch_mlp + shared_expert + shared_expert_gate layout.
+    "qwen35moe": {
+        "module": "mlp.switch_mlp",
+        "router": "mlp.gate",
+        "shared": "mlp.shared_expert",
+        "fused_gate": ("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight"),
+        "correction_bias": None,
+        "strict": True,
+    },
     # DeepSeek-V2 has no `noaux_tc` gate, but the MLA mapper is shared with V3,
     # so `exp_probs_b` maps the same way for all four families below. The tensor
     # only exists in GGUFs whose router is bias-corrected.
@@ -239,10 +249,13 @@ def test_the_matrix_covers_every_moe_architecture():
 
 
 def test_the_runtime_table_explains_its_gaps():
-    """Every family is checked against mlx-lm except the one named here."""
+    """Every family is checked against mlx-lm except the ones named here."""
     assert set(RUNTIME) <= set(FAMILIES)
-    assert set(FAMILIES) - set(RUNTIME) == {"glm-dsa"}, (
-        f"undocumented runtime gaps: {sorted(set(FAMILIES) - set(RUNTIME) - {'glm-dsa'})}"
+    # `glm-dsa` needs an indexer config; `qwen35moe` nests weights under
+    # `language_model.model.*` via sanitize() and is resolved in test_runtime_registry.py.
+    expected_gaps = {"glm-dsa", "qwen35moe"}
+    assert set(FAMILIES) - set(RUNTIME) == expected_gaps, (
+        f"undocumented runtime gaps: {sorted(set(FAMILIES) - set(RUNTIME) - expected_gaps)}"
     )
 
 
@@ -319,7 +332,7 @@ def test_the_shared_expert_spellings_are_not_interchangeable():
         arch for arch, row in FAMILIES.items() if row["shared"] == "mlp.shared_experts"
     }
 
-    assert singular == {"qwen2moe"}
+    assert singular == {"qwen2moe", "qwen35moe"}
     assert plural == {"deepseek2", "deepseek3", "glm4moe", "glm-dsa"}
 
 
@@ -329,10 +342,10 @@ def test_the_shared_expert_spellings_are_not_interchangeable():
 def test_the_fused_gate_table_lists_exactly_the_families_that_have_one():
     assert {
         arch for arch, row in FAMILIES.items() if row["fused_gate"] is not None
-    } == {"qwen2moe", "gemma4"}
+    } == {"qwen2moe", "qwen35moe", "gemma4"}
 
 
-@pytest.mark.parametrize("arch", ["qwen2moe", "gemma4"])
+@pytest.mark.parametrize("arch", ["qwen2moe", "qwen35moe", "gemma4"])
 def test_the_fused_gate_lands_on_its_target(arch):
     """Qwen2-MoE's shared-expert gate is a matrix; Gemma4's is a per-layer scale."""
     source, target = FAMILIES[arch]["fused_gate"]

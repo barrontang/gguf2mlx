@@ -117,6 +117,7 @@ DECLARED_COVERAGE_GAPS: dict[str, str] = {
     "gemma4": "adapter is fixture-tested only; no pinned public GGUF yet",
     "glm-dsa": "MoE with a full-indexer path; needs a dedicated router-protect case",
     "glm4moe": "MoE; same download budget as the other expert models",
+    "granite": "adapter ships with preserve support; no pinned public GGUF yet",
     "mistral": "shares llama's tensor map, which is pinned; no pinned mistral GGUF yet",
     "olmo2": "adapter ships with preserve support; no small pinned public GGUF yet",
     "mixtral": "8x7B MoE; the smallest public quant is ~18 GB, over the per-runner budget",
@@ -127,6 +128,8 @@ DECLARED_COVERAGE_GAPS: dict[str, str] = {
     "qwen36": "hybrid adapter, fixture-tested; no small pinned GGUF yet",
     "qwen38": "hybrid adapter, fixture-tested; no small pinned GGUF yet",
     "qwen3moe": "MoE; weekly-moe.yml exercises two families, not this matrix",
+    "qwen35moe": "hybrid-attention MoE; smallest public GGUF exceeds the per-runner budget",
+    "smollm3": "adapter ships with preserve support; no pinned public GGUF yet",
     "stablelm": "adapter ships; no pinned public GGUF yet",
 }
 

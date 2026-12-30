@@ -124,6 +124,8 @@ ARCH_MAP: dict[str, str] = {
     "command-r-plus": "cohere",
     "qwen2": "qwen2",
     "qwen3": "qwen3",
+    "qwen35moe": "qwen3_5_moe",
+    "smollm3": "smollm3",
     **{
         arch: "qwen3_5"
         for arch in (
