@@ -31,6 +31,9 @@ Qwen2.5-VL, Qwen3-VL, and a dense MiniCPM-V 4.7 1B adapter.
 | OLMo 2 | `olmo2` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.olmo2`) | ❌ | — | ✅ generic package/verify | ❌ |
 | IBM Granite | `granite` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.granite`) | ❌ | — | ✅ generic package/verify | ❌ |
 | SmolLM3 | `smollm3` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.smollm3`) | ❌ | — | ✅ generic package/verify | ❌ |
+| OpenAI `gpt-oss` | `gpt-oss` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.gpt_oss`) | ✅ | — | ✅ generic package/verify | ❌ |
+| Liquid AI LFM2 | `lfm2` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.lfm2`) | ❌ | — | ✅ generic package/verify | ❌ |
+| Cohere2 | `cohere2` | ✅ + preserve | ❌ (fixture-validated against `mlx_lm.models.cohere2`) | ❌ | — | ✅ generic package/verify | ❌ |
 | GLM | `glm-dsa` | ⚠️ experimental | ❌ | ✅ | ⚠️ experimental; JANG runtime unverified | ✅ generic package/verify | ❌ |
 | LLaVA | `llava`, or `llama` + CLIP/mmproj | ✅ direct/hybrid fixture-validated | Tiny image-path parity; pretrained quality unverified | ❌ | Language-only 4-bit | ✅ generic package/verify | ✅ Llama + CLIP only |
 | LLaVA-NeXT (anyres) | `llava_next` + CLIP-L/336 `mmproj` | ✅ direct (no HF vision) | ✅ llava-v1.6-vicuna-7b Q4_K_M + F16 mmproj: 378/378 mmproj tensors consumed, 380/380 emitted names match the HF index by name and shape, 375/375 tower parameters load strictly into mlx-vlm and the tower runs. The text half must come from the same HF checkpoint: llama.cpp's LLaVA exports drop the `<image>` row and are refused by name | ❌ | Not measured | ✅ generic package/verify | ✅ CLIP + anyres projector + `model.image_newline` |
@@ -88,7 +91,7 @@ minimum pinned `mlx-lm`/`mlx-vlm` registries.
 | `mistral`, `phi4` | share `llama`'s tensor map and `phi3`'s sliding-window adapter, both pinned |
 | `mixtral` | 8x7B MoE; the smallest public quant is ~18 GB, over the per-runner budget. `tests/test_mixtral.py` pins both on-disk layouts and checks every emitted name against `mlx_lm.models.mixtral` instead |
 | `qwen36`, `qwen38` (and their alias spellings) | newer hybrid variants share the dense Qwen3.5 adapter and are fixture-tested; only `qwen35` has a pinned real-model case |
-| `stablelm`, `olmo2`, `granite`, `smollm3` | adapters ship with preserve support; no pinned public GGUF yet |
+| `stablelm`, `olmo2`, `granite`, `smollm3`, `cohere2`, `lfm2`, `gpt-oss` | adapters ship with preserve support; no pinned public GGUF yet |
 | `qwen2_vl`, `qwen3_vl` | full VLM entries need the matching HF repo beside the GGUF; `vision.yml` owns that path |
 
 Pin an entry by adding it to `tests/load_matrix.json` and deleting its line from

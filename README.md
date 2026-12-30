@@ -25,7 +25,7 @@ gguf2mlx convert --input model-Q4_K_M.gguf --output ./mlx-model --quant-source p
 | Capability | What you get |
 |---|---|
 | **Zero double-quantization** | `--quant-source preserve` re-expresses GGUF blocks (`Q4_0`–`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`) directly onto MLX's 32-value affine grid in pure NumPy — no second quantization pass and **no Apple Silicon required** (runs on Linux CI & [HF Spaces](spaces/gguf2mlx-publisher/README.md)). Opt-in `--non-affine-fallback 4bit` handles `IQ*`/`Q2_K`/`Q3_K` too. |
-| **Hottest HF LLMs, MoEs & VLMs** | **27 canonical architectures** — Llama, Mistral, Mixtral, Qwen2/3/3.5, Qwen2/3/3.5 MoE, Gemma 1–4, Phi-3/4, DeepSeek, GLM, IBM Granite, SmolLM3, OLMo 2, StableLM — plus **6 explicit VLM adapters** (LLaVA-1.5, LLaVA-NeXT, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, MiniCPM-V 4.7). |
+| **Hottest HF LLMs, MoEs & VLMs** | **30 canonical architectures** — Llama, Mistral, Mixtral, Qwen2/3/3.5, Qwen2/3/3.5 MoE, Gemma 1–4, Phi-3/4, DeepSeek, GLM, OpenAI `gpt-oss`, Liquid LFM2, Cohere2, IBM Granite, SmolLM3, OLMo 2, StableLM — plus **6 explicit VLM adapters** (LLaVA-1.5, LLaVA-NeXT, Qwen2-VL, Qwen2.5-VL, Qwen3-VL, MiniCPM-V 4.7). |
 | **Fail-closed & weight-audited** | Explicit architecture contracts (never a silent "Llama fallback"). Every run writes `conversion_report.json` with per-tensor relative-L2 verification (`gguf2mlx verify`). |
 | **One-click Hub publishing** | `gguf2mlx publish`, `.github/workflows/publish-mlx.yml`, and the Gradio HF Space handle split-GGUF merging, provenance cards, and private-by-default uploads. |
 
@@ -116,11 +116,12 @@ disagree, is re-fitted at the source width and gated separately, keeping a Q6_K
 artifact at **1.067x** the GGUF instead of the 2.4x the old FP16 fallback
 produced (`--preserve-fallback 8bit|float16` trades error for size). It fails
 closed for anything outside `llama`, `mistral`, `mixtral`, `stablelm`, `olmo2`,
-`granite`, `smollm3`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35moe`,
-`gemma`, `gemma2`, `gemma3`, `gemma4`, `phi3`, `phi4`, the Qwen3.5-family
-hybrid layouts (`qwen35`/`qwen36`/`qwen38` and aliases), and multi-width VLMs.
-MoE routers and Qwen3.5 SSM vectors/`conv1d` remain in float because they are
-not affine matrices; projection and 3D expert tensors keep their codes.
+`granite`, `smollm3`, `cohere2`, `lfm2`, `gpt-oss`, `qwen2`, `qwen3`,
+`qwen2moe`, `qwen3moe`, `qwen35moe`, `gemma`, `gemma2`, `gemma3`, `gemma4`,
+`phi3`, `phi4`, the Qwen3.5-family hybrid layouts (`qwen35`/`qwen36`/`qwen38`
+and aliases), and multi-width VLMs. MoE routers and Qwen3.5/LFM2 SSM/conv
+tensors remain in float because they are not affine matrices; projection and
+3D expert tensors keep their codes.
 Numbers and tolerances: [Preserve tier](docs/quality-gates.md#preserve-tier).
 
 ```bash
@@ -172,6 +173,9 @@ real-checkpoint validation.
 | OLMo 2 | `olmo2` | ✅ + preserve | fixture-validated against `mlx_lm.models.olmo2` |
 | IBM Granite | `granite` | ✅ + preserve | fixture-validated against `mlx_lm.models.granite` |
 | SmolLM3 | `smollm3` | ✅ + preserve | fixture-validated against `mlx_lm.models.smollm3` |
+| OpenAI `gpt-oss` | `gpt-oss` | ✅ + preserve | fixture-validated against `mlx_lm.models.gpt_oss` (MoE + attention sinks) |
+| Liquid AI LFM2 | `lfm2` | ✅ + preserve | fixture-validated against `mlx_lm.models.lfm2` (ShortConv + attention) |
+| Cohere2 | `cohere2` | ✅ + preserve | fixture-validated against `mlx_lm.models.cohere2` |
 | LLaVA / LLaVA-NeXT / Qwen2-VL / Qwen2.5-VL / Qwen3-VL / MiniCPM-V | mmproj pairs | ✅ + preserve | Qwen2-VL-2B real-image acceptance; LLaVA-NeXT, Qwen2.5-VL-3B, and Qwen3-VL-2B tensor-exact vs HF |
 
 `preserve` means `--quant-source preserve` is available (Q4_0, Q4_1, Q5_0, Q5_1,

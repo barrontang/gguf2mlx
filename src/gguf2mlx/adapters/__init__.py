@@ -15,8 +15,11 @@ from .base import (
     PreservePolicy,
     TransformState,
 )
+from .cohere2 import Cohere2Adapter
 from .gemma import Gemma1Adapter, Gemma4Adapter, Gemma23Adapter
+from .gpt_oss import GptOssAdapter
 from .granite import GraniteAdapter
+from .lfm2 import LFM2Adapter
 from .llama import LlamaAdapter, MistralAdapter, MixtralAdapter, StableLMAdapter
 from .mla import DeepSeekAdapter, GLM4MoEAdapter, GLMDSAAdapter
 from .olmo2 import OLMo2Adapter
@@ -56,6 +59,9 @@ def build_default_registry() -> AdapterRegistry:
         OLMo2Adapter(),
         GraniteAdapter(),
         SmolLM3Adapter(),
+        Cohere2Adapter(),
+        LFM2Adapter(),
+        GptOssAdapter(),
         DeepSeekAdapter(),
         GLM4MoEAdapter(),
         GLMDSAAdapter(),
@@ -80,6 +86,7 @@ def register_adapter(adapter: ModelAdapter, *, replace: bool = False) -> ModelAd
 __all__ = [
     "DEFAULT_REGISTRY",
     "AdapterRegistry",
+    "Cohere2Adapter",
     "DeepSeekAdapter",
     "ExpertStack",
     "GLM4MoEAdapter",
@@ -87,8 +94,10 @@ __all__ = [
     "Gemma1Adapter",
     "Gemma4Adapter",
     "Gemma23Adapter",
+    "GptOssAdapter",
     "GraniteAdapter",
     "HybridAttentionContract",
+    "LFM2Adapter",
     "LlamaAdapter",
     "MistralAdapter",
     "MixtralAdapter",

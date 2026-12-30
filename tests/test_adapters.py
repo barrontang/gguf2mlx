@@ -771,3 +771,227 @@ def test_qwen35moe_adapter_preserves_3d_experts_and_keeps_ssm_float(tmp_path: Pa
     assert cfg["num_experts"] == experts
     assert cfg["moe_intermediate_size"] == inter
     assert cfg["shared_expert_intermediate_size"] == inter
+
+
+def test_cohere2_and_lfm2_adapters_preserve(tmp_path: Path) -> None:
+    """Cohere2 (logit_scale + sliding window) and LFM2 (ShortConv reshape + attention) preserve."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab = 256, 256, 32
+    rng = np.random.default_rng(83)
+
+    def _mat(rows: int, cols: int) -> np.ndarray:
+        return rng.standard_normal((rows, cols)).astype(np.float32) * 0.05
+
+    # Cohere2
+    cohere_path = tmp_path / "cohere2.gguf"
+    writer = GGUFWriter(str(cohere_path), "cohere2")
+    writer.add_name("synthetic-cohere2")
+    writer.add_uint32("cohere2.vocab_size", vocab)
+    writer.add_uint32("cohere2.embedding_length", hidden)
+    writer.add_uint32("cohere2.block_count", 1)
+    writer.add_uint32("cohere2.attention.head_count", 4)
+    writer.add_uint32("cohere2.attention.head_count_kv", 2)
+    writer.add_uint32("cohere2.feed_forward_length", inter)
+    writer.add_uint32("cohere2.context_length", 128)
+    writer.add_float32("cohere2.logit_scale", 0.0625)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+        ("ffn_gate", inter, hidden),
+        ("ffn_up", inter, hidden),
+        ("ffn_down", hidden, inter),
+    ):
+        writer.add_tensor(
+            f"blk.0.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    ones = np.ones((hidden,), dtype=np.float32)
+    writer.add_tensor("blk.0.attn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    cohere_out = tmp_path / "cohere2_out"
+    assert core.convert(str(cohere_path), str(cohere_out), quant_source="preserve") is True
+    cohere_report = json.loads((cohere_out / "conversion_report.json").read_text())
+    assert cohere_report["gates"] == {"weight": "pass", "preserve": "pass"}
+    cohere_cfg = json.loads((cohere_out / "config.json").read_text())
+    assert cohere_cfg["model_type"] == "cohere2"
+    assert cohere_cfg["logit_scale"] == pytest.approx(0.0625)
+
+    # LFM2 (layer 0 = ShortConv, layer 1 = full attention)
+    lfm_path = tmp_path / "lfm2.gguf"
+    writer = GGUFWriter(str(lfm_path), "lfm2")
+    writer.add_name("synthetic-lfm2")
+    writer.add_uint32("lfm2.vocab_size", vocab)
+    writer.add_uint32("lfm2.embedding_length", hidden)
+    writer.add_uint32("lfm2.block_count", 2)
+    writer.add_uint32("lfm2.attention.head_count", 4)
+    writer.add_uint32("lfm2.attention.head_count_kv", 2)
+    writer.add_uint32("lfm2.feed_forward_length", inter)
+    writer.add_uint32("lfm2.context_length", 128)
+    writer.add_uint32("lfm2.shortconv.l_cache", 3)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    # Layer 0: ShortConv
+    writer.add_tensor(
+        "blk.0.shortconv.in_proj.weight",
+        encode_q4_k(_mat(hidden * 3, hidden)),
+        raw_dtype=GGMLQuantizationType.Q4_K,
+    )
+    writer.add_tensor(
+        "blk.0.shortconv.out_proj.weight",
+        encode_q4_k(_mat(hidden, hidden)),
+        raw_dtype=GGMLQuantizationType.Q4_K,
+    )
+    writer.add_tensor("blk.0.shortconv.conv.weight", np.ones((hidden, 3), dtype=np.float32))
+    # Layer 1: Full attention
+    for suffix, rows, cols in (
+        ("attn_q", hidden, hidden),
+        ("attn_k", hidden // 2, hidden),
+        ("attn_v", hidden // 2, hidden),
+        ("attn_output", hidden, hidden),
+    ):
+        writer.add_tensor(
+            f"blk.1.{suffix}.weight",
+            encode_q4_k(_mat(rows, cols)),
+            raw_dtype=GGMLQuantizationType.Q4_K,
+        )
+    writer.add_tensor("blk.1.attn_q_norm.weight", np.ones((hidden // 4,), dtype=np.float32))
+    writer.add_tensor("blk.1.attn_k_norm.weight", np.ones((hidden // 4,), dtype=np.float32))
+    for layer in (0, 1):
+        for suffix, rows, cols in (
+            ("ffn_gate", inter, hidden),
+            ("ffn_up", inter, hidden),
+            ("ffn_down", hidden, inter),
+        ):
+            writer.add_tensor(
+                f"blk.{layer}.{suffix}.weight",
+                encode_q4_k(_mat(rows, cols)),
+                raw_dtype=GGMLQuantizationType.Q4_K,
+            )
+        writer.add_tensor(f"blk.{layer}.attn_norm.weight", ones)
+        writer.add_tensor(f"blk.{layer}.ffn_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    lfm_out = tmp_path / "lfm2_out"
+    assert core.convert(str(lfm_path), str(lfm_out), quant_source="preserve") is True
+    lfm_report = json.loads((lfm_out / "conversion_report.json").read_text())
+    assert lfm_report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert lfm_report["tensor_layout"]["model.layers.0.conv.conv.weight"]["layout"] == "reshaped"
+    assert "model.embedding_norm.weight" in lfm_report["tensor_layout"]
+    lfm_cfg = json.loads((lfm_out / "config.json").read_text())
+    assert lfm_cfg["model_type"] == "lfm2"
+    assert lfm_cfg["full_attn_idxs"] == [1]
+    assert lfm_cfg["layer_types"] == ["conv", "full_attention"]
+
+
+def test_gpt_oss_adapter_preserves_3d_experts_and_sinks(tmp_path: Path) -> None:
+    """OpenAI gpt-oss preserves 3D SwitchGLU experts, protects router, and keeps sinks float."""
+    from gguf import GGMLQuantizationType, GGUFWriter
+
+    from tests.quant_fixtures import encode_q4_k, encode_q8_0
+
+    hidden, inter, vocab, experts = 256, 256, 32, 2
+    rng = np.random.default_rng(89)
+    gguf_path = tmp_path / "gpt_oss.gguf"
+    writer = GGUFWriter(str(gguf_path), "gpt-oss")
+    writer.add_name("synthetic-gpt-oss")
+    writer.add_uint32("gpt-oss.vocab_size", vocab)
+    writer.add_uint32("gpt-oss.embedding_length", hidden)
+    writer.add_uint32("gpt-oss.block_count", 2)
+    writer.add_uint32("gpt-oss.attention.head_count", 4)
+    writer.add_uint32("gpt-oss.attention.head_count_kv", 2)
+    writer.add_uint32("gpt-oss.feed_forward_length", inter)
+    writer.add_uint32("gpt-oss.expert_feed_forward_length", inter)
+    writer.add_uint32("gpt-oss.expert_count", experts)
+    writer.add_uint32("gpt-oss.expert_used_count", 1)
+    writer.add_uint32("gpt-oss.context_length", 128)
+    writer.add_token_list([f"t{i}" for i in range(vocab)])
+    writer.add_token_types([1] * vocab)
+
+    def _mat(*shape: int) -> np.ndarray:
+        return rng.standard_normal(shape).astype(np.float32) * 0.05
+
+    writer.add_tensor(
+        "token_embd.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    writer.add_tensor(
+        "output.weight",
+        encode_q8_0(_mat(vocab, hidden)),
+        raw_dtype=GGMLQuantizationType.Q8_0,
+    )
+    ones = np.ones((hidden,), dtype=np.float32)
+    for layer in (0, 1):
+        for suffix, rows, cols in (
+            ("attn_q", hidden, hidden),
+            ("attn_k", hidden // 2, hidden),
+            ("attn_v", hidden // 2, hidden),
+            ("attn_output", hidden, hidden),
+        ):
+            writer.add_tensor(
+                f"blk.{layer}.{suffix}.weight",
+                encode_q4_k(_mat(rows, cols)),
+                raw_dtype=GGMLQuantizationType.Q4_K,
+            )
+        writer.add_tensor(f"blk.{layer}.attn_sinks.weight", np.zeros((4,), dtype=np.float32))
+        writer.add_tensor(
+            f"blk.{layer}.ffn_gate_inp.weight",
+            encode_q8_0(_mat(experts, hidden)),
+            raw_dtype=GGMLQuantizationType.Q8_0,
+        )
+        for proj, rows, cols in (
+            ("gate", inter, hidden),
+            ("up", inter, hidden),
+            ("down", hidden, inter),
+        ):
+            writer.add_tensor(
+                f"blk.{layer}.ffn_{proj}_exps.weight",
+                encode_q4_k(_mat(experts, rows, cols)),
+                raw_dtype=GGMLQuantizationType.Q4_K,
+            )
+        writer.add_tensor(f"blk.{layer}.attn_norm.weight", ones)
+        writer.add_tensor(f"blk.{layer}.post_attention_norm.weight", ones)
+    writer.add_tensor("output_norm.weight", ones)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    out_dir = tmp_path / "gpt_oss_out"
+    assert core.convert(str(gguf_path), str(out_dir), quant_source="preserve") is True
+    report = json.loads((out_dir / "conversion_report.json").read_text())
+    assert report["gates"] == {"weight": "pass", "preserve": "pass"}
+    assert report["preserve"]["kept_float16"]["counts"]["moe_router_protected"] == 2
+    assert "model.layers.0.mlp.experts.gate_proj.weight" in report["preserve"]["plan"]
+    assert "model.layers.0.self_attn.sinks" in report["tensor_layout"]
+    cfg = json.loads((out_dir / "config.json").read_text())
+    assert cfg["model_type"] == "gpt_oss"
+    assert cfg["num_local_experts"] == experts
+    assert cfg["layer_types"] == ["sliding_attention", "full_attention"]

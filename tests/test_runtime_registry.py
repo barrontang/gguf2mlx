@@ -29,6 +29,7 @@ MINIMUM_MLX_VLM = (0, 7, 10)
 # Explicit inventory on purpose: adding an adapter must update this list and
 # therefore force a conscious decision about the runtime that can load it.
 EXPECTED_LLM_MODEL_TYPES = frozenset({
+    "cohere2",
     "deepseek_v2",
     "deepseek_v3",
     "gemma",
@@ -37,7 +38,9 @@ EXPECTED_LLM_MODEL_TYPES = frozenset({
     "gemma4_text",
     "glm4_moe",
     "glm_moe_dsa",
+    "gpt_oss",
     "granite",
+    "lfm2",
     "llama",
     "mistral",
     "mixtral",

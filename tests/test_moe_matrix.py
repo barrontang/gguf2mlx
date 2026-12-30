@@ -120,6 +120,15 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "correction_bias": None,
         "strict": True,
     },
+    # OpenAI gpt-oss places its router at mlp.router and SwitchGLU at mlp.experts.
+    "gpt-oss": {
+        "module": "mlp.experts",
+        "router": "mlp.router",
+        "shared": None,
+        "fused_gate": None,
+        "correction_bias": None,
+        "strict": True,
+    },
 }
 
 #: Families whose mapper rejects an unlisted tensor instead of passing it through.
@@ -209,6 +218,13 @@ RUNTIME: dict[str, tuple[str, dict[str, Any]]] = {
         "max_position_embeddings": 64, "num_key_value_heads": 1,
         "num_global_key_value_heads": 1,
     }),
+    "gpt-oss": ("gpt_oss", {
+        "model_type": "gpt_oss", "vocab_size": 16, "hidden_size": 8,
+        "intermediate_size": 12, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "num_local_experts": 2, "num_experts_per_tok": 1,
+        "sliding_window": 4, "rms_norm_eps": 1e-5,
+    }),
 }
 
 
@@ -277,7 +293,7 @@ def test_no_router_is_left_under_its_gguf_name(arch):
 
     assert mapped is not None
     assert "blk." not in mapped
-    assert mapped.endswith((".gate.weight", ".router.proj.weight"))
+    assert mapped.endswith((".gate.weight", ".router.proj.weight", ".router.weight"))
 
 
 @pytest.mark.parametrize("arch", sorted(FAMILIES))

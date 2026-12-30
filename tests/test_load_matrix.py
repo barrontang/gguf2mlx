@@ -110,6 +110,7 @@ _ALIASES = {
 # adding an architecture to `CONVERTIBLE_ARCHES` without pinning a case (or
 # listing it below) fails `test_every_convertible_architecture_is_covered_or_declared`.
 DECLARED_COVERAGE_GAPS: dict[str, str] = {
+    "cohere2": "adapter ships with preserve support; no small pinned public GGUF yet",
     "deepseek2": "MoE with MLA; the smallest public GGUF far exceeds the per-runner budget",
     "deepseek3": "MoE with MLA; same download budget as deepseek2",
     "gemma": "gemma2 covers the shared adapter; no small pinned gemma GGUF yet",
@@ -117,7 +118,9 @@ DECLARED_COVERAGE_GAPS: dict[str, str] = {
     "gemma4": "adapter is fixture-tested only; no pinned public GGUF yet",
     "glm-dsa": "MoE with a full-indexer path; needs a dedicated router-protect case",
     "glm4moe": "MoE; same download budget as the other expert models",
+    "gpt-oss": "MoE (20B+); smallest public GGUF exceeds the per-runner budget",
     "granite": "adapter ships with preserve support; no pinned public GGUF yet",
+    "lfm2": "hybrid ShortConv+Attention adapter ships with preserve; no pinned GGUF yet",
     "mistral": "shares llama's tensor map, which is pinned; no pinned mistral GGUF yet",
     "olmo2": "adapter ships with preserve support; no small pinned public GGUF yet",
     "mixtral": "8x7B MoE; the smallest public quant is ~18 GB, over the per-runner budget",

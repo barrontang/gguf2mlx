@@ -126,6 +126,9 @@ ARCH_MAP: dict[str, str] = {
     "qwen3": "qwen3",
     "qwen35moe": "qwen3_5_moe",
     "smollm3": "smollm3",
+    "cohere2": "cohere2",
+    "lfm2": "lfm2",
+    "gpt-oss": "gpt_oss",
     **{
         arch: "qwen3_5"
         for arch in (

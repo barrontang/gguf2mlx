@@ -217,6 +217,7 @@ def build_config(
         "qwen3moe",
         "qwen35moe",
         "qwen3_5_moe",
+        "gpt-oss",
         "deepseek2",
         "deepseek3",
         "glm4moe",
