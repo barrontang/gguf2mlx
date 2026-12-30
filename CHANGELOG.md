@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.4.0 (2026-12-30)
+
+### Preserve quantization expanded across Gemma, Phi, Mixtral, StableLM, and OLMo 2
+
+- Enabled `--quant-source preserve` for **Gemma 1/2/3** (`gemma`, `gemma2`,
+  `gemma3`, preserving affine projections while still applying Gemma's `-1` norm
+  de-centering), **Phi-3/Phi-4** (`phi3`, `phi4`, supporting fused QKV,
+  LongRoPE factor skipping with `reproduced_from_config` reporting, and legacy
+  split-QKV float16 fusion), **Mixtral** (both stacked 3D experts and legacy
+  per-expert stacking with router protection), **StableLM** (`stablelm`), and
+  **OLMo 2** (`olmo2`).
+- Fixed text-only Gemma 3 GGUF conversion: removed `"gemma3"` from
+  `VLM_ARCHITECTURES` in `src/gguf2mlx/vlm.py` so text-only Gemma 3 checkpoints
+  are no longer misclassified as multimodal (while multimodal files with vision
+  tensors, `clip.vision.*` metadata, or `--mmproj` still route to VLM).
+
+### Pure-NumPy non-affine refit fallback (`--non-affine-fallback 4bit|8bit`)
+
+- Added opt-in `--non-affine-fallback {float16,4bit,8bit}` (default `float16`
+  for strict preserve semantics) to `gguf2mlx convert`, `gguf2mlx publish`,
+  `.github/workflows/publish-mlx.yml`, and the Gradio Hugging Face Space
+  (`spaces/gguf2mlx-publisher/`).
+- Enables Linux CI and HF Space runs to convert non-affine `IQ*`, `Q2_K`,
+  `Q3_K`, `TQ*`, and `MXFP4` GGUFs into compact 4-bit or 8-bit MLX affine
+  checkpoints in pure NumPy, audited honestly under the `inexact` tier.
+
+### OLMo 2 adapter & canonical chat-template fallbacks
+
+- Added `OLMo2Adapter` (`src/gguf2mlx/adapters/olmo2.py`) mapping OLMo 2
+  post-attention/FFN norms and full-width QK RMSNorms to `mlx_lm.models.olmo2`,
+  bringing the registry to 24 canonical architectures.
+- Added `CANONICAL_CHAT_TEMPLATES` and `get_canonical_chat_template(arch)` in
+  `src/gguf2mlx/chat_validation.py` (validated across all five conversation
+  shapes) and exposed opt-in `--fallback-chat-template` on `gguf2mlx convert`.
+
+### Continued core modularization & doc consistency guards
+
+- Extracted `.mlx` bundle packaging/verification into `src/gguf2mlx/bundle.py`,
+  CLI parsing/dispatch into `src/gguf2mlx/cli.py`, and HF config/RoPE recovery
+  into `src/gguf2mlx/config.py`, trimming `src/gguf2mlx/gguf2mlx.py` by ~1,000
+  lines while preserving full backwards-compatible re-exports.
+- Tightened `tests/test_docs_consistency.py` to assert preserve-supported
+  architectures and shipped VLM adapters directly against `DEFAULT_REGISTRY`.
+
 ## 2.3.0 (2026-12-29)
 
 ### Modular `ModelAdapter` architecture and registry
