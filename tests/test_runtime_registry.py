@@ -40,6 +40,7 @@ EXPECTED_LLM_MODEL_TYPES = frozenset({
     "llama",
     "mistral",
     "mixtral",
+    "olmo2",
     "phi3",
     "qwen2",
     "qwen2_moe",
