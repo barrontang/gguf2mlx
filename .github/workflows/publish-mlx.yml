@@ -57,7 +57,7 @@ on:
         type: boolean
       converter_version:
         description: Published gguf2mlx version to install
-        default: "2.4.0"
+        default: "2.5.0"
         type: string
   workflow_call:
     inputs:
@@ -103,7 +103,7 @@ on:
         type: string
       converter_version:
         description: Published gguf2mlx version to install (needs the publish subcommand)
-        default: "2.4.0"
+        default: "2.5.0"
         type: string
     secrets:
       HF_TOKEN:

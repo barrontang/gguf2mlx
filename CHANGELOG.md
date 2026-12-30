@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.5.0 (2026-12-30)
+
+### Six new hot Hugging Face model families (all `--quant-source preserve` enabled)
+
+- **Qwen3.5 MoE (`qwen35moe`)** (`src/gguf2mlx/adapters/qwen.py`): Combines
+  Qwen3.5 hybrid Gated DeltaNet attention with 3D stacked `switch_mlp` experts,
+  `shared_expert`, `shared_expert_gate`, and router protection for
+  `mlx_lm.models.qwen3_5_moe`.
+- **OpenAI `gpt-oss` (`gpt-oss`)** (`src/gguf2mlx/adapters/gpt_oss.py`): Supports
+  `gpt-oss-20b` / `120b` sliding/full attention, attention sinks
+  (`self_attn.sinks`), router protection (`mlp.router`), and 3D `SwitchGLU`
+  experts (`mlp.experts.*`) for `mlx_lm.models.gpt_oss` (pairs directly with
+  `--non-affine-fallback 4bit` for MXFP4 GGUFs).
+- **Liquid AI LFM2 (`lfm2`)** (`src/gguf2mlx/adapters/lfm2.py`): Hybrid
+  ShortConv + Full Attention adapter for `mlx_lm.models.lfm2` with automatic
+  `shortconv.conv.weight` 2D→3D reshape and `full_attn_idxs` / `layer_types`
+  detection.
+- **Cohere2 (`cohere2`)** (`src/gguf2mlx/adapters/cohere2.py`): Command-A /
+  Command-R7B adapter with `logit_scale`, sliding-window pattern, and
+  `traditional=True` RoPE preservation for `mlx_lm.models.cohere2`.
+- **IBM Granite (`granite`)** (`src/gguf2mlx/adapters/granite.py`): Granite
+  3.x/4.x dense adapter with `embedding_multiplier`, `logits_scaling`,
+  `residual_multiplier`, and `attention_multiplier` for `mlx_lm.models.granite`.
+- **HuggingFace SmolLM3 (`smollm3`)** (`src/gguf2mlx/adapters/smollm3.py`):
+  Periodic NoPE (`no_rope_layer_interval` / `no_rope_layers`) adapter for
+  `mlx_lm.models.smollm3`.
+- Brings the registry to **30 canonical LLM architectures** (plus 6 explicit
+  VLM adapters), all verified in `tests/test_runtime_registry.py`,
+  `tests/test_moe_matrix.py`, and `tests/test_adapters.py`.
+
+### Documentation & adoption visibility
+
+- Upgraded `README.md` above the fold with a 2-line quickstart, live PyPI
+  download badge (`pepy.tech`), and a feature-comparison table.
+- Added PyPI adoption links (`pepy.tech` and `pypistats.org`) to
+  `docs/stats.md`.
+
 ## 2.4.0 (2026-12-30)
 
 ### Preserve quantization expanded across Gemma, Phi, Mixtral, StableLM, and OLMo 2
